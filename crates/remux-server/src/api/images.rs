@@ -100,6 +100,23 @@ async fn items_images_inner(
             .clone(),
     };
 
+    // A backdrop asked for wider than it is stored, such as full screen on a
+    // 4K TV, comes from TMDB's original. Smaller requests keep the stored
+    // size: remote images are proxied as they are, and originals run to
+    // several MB.
+    let full_backdrop = matches!(image_type, api::ImageType::Backdrop)
+        && [q.fill_width, q.width, q.max_width]
+            .into_iter()
+            .flatten()
+            .max()
+            .is_some_and(|width| width > crate::addons::tmdb::TMDB_BACKDROP_WIDTH);
+    let upstream = |url: &str| -> String {
+        full_backdrop
+            .then(|| crate::addons::tmdb::full_size_tmdb_backdrop(url))
+            .flatten()
+            .unwrap_or_else(|| url.to_string())
+    };
+
     // Resolve to (raw_bytes, content_type, source_key_for_cache, is_remote).
     // is_remote=true means the bytes came from an external URL and must not be
     // re-encoded — proxy them as-is.
@@ -292,7 +309,7 @@ async fn items_images_inner(
                             .await
                             .map(|(b, ct)| (b, ct.to_string(), false))
                     } else {
-                        fetch_upstream(&img.path)
+                        fetch_upstream(&upstream(&img.path))
                             .await
                             .map(|(b, ct)| (b, ct, true))
                     };
@@ -340,7 +357,7 @@ async fn items_images_inner(
                         } else {
                             // Always proxy external URLs rather than redirecting — some clients
                             // (e.g. Infuse) do not follow redirects for image requests.
-                            match fetch_upstream(&img.path).await {
+                            match fetch_upstream(&upstream(&img.path)).await {
                                 Ok((b, ct)) => Some((b, ct, source_key, true)),
                                 Err(e) if can_regenerate => {
                                     warn!(id = %id, error = %e, "stored collection image fetch failed, regenerating");
@@ -439,7 +456,7 @@ async fn items_images_inner(
                         .map(str::to_owned),
                 });
             let url = url.context_not_found("media image not found")?;
-            let (b, ct) = fetch_upstream(&url)
+            let (b, ct) = fetch_upstream(&upstream(&url))
                 .await
                 .context_not_found("image fetch failed")?;
             (b, ct, url, true)

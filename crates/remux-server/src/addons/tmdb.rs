@@ -108,11 +108,26 @@ fn tmdb_file(path: &str) -> std::borrow::Cow<'_, str> {
     }
 }
 
+/// The width TMDB backdrops are stored at. Remote images are proxied as
+/// they are, so this is what most clients get.
+pub(crate) const TMDB_BACKDROP_WIDTH: u32 = 1280;
+
+/// A TMDB backdrop at its original size, which is 3840px wide for most:
+/// what fills a 4K TV, where w1280 was visibly soft. `None` for any URL
+/// that is not a stored TMDB backdrop.
+pub(crate) fn full_size_tmdb_backdrop(url: &str) -> Option<String> {
+    let path = url.strip_prefix("https://image.tmdb.org/t/p/w1280/")?;
+    Some(format!("https://image.tmdb.org/t/p/original/{path}"))
+}
+
 fn tmdb_image(path: Option<&str>, kind: db::ImageKind) -> Option<String> {
     let size = match kind {
+        db::ImageKind::Backdrop => "w1280",
         // A logo is proxied as is, never resized for the client, so it has
-        // to be sharp on a 4K screen: 500px was visibly soft there.
-        db::ImageKind::Backdrop | db::ImageKind::Logo => "w1280",
+        // to be sharp on a 4K screen: 500px was visibly soft there. It
+        // spans at most a third of the screen. TMDB renders an SVG logo to
+        // PNG only at its fixed sizes, not at `original`.
+        db::ImageKind::Logo => "w1280",
         db::ImageKind::Primary | db::ImageKind::Thumb => "w780",
     };
     path.filter(|p| !p.is_empty())

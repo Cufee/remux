@@ -1,0 +1,59 @@
+# Builds the Remux image for John's home cluster: the upstream nightly image
+# this branch is based on, with the server binary built from this branch.
+name: Fast-start image
+
+on:
+  push:
+    branches: [fast-start]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+env:
+  # Upstream nightly 0.43.2-nightly.20261210.g24d73485, the commit this branch starts from.
+  BASE_IMAGE: ghcr.io/lostb1t/remux:nightly@sha256:5bd2710c487b8fa18f3ecc31ad8db666d2a8ebd9ce3c0a171fda8e339ff42a21
+
+jobs:
+  image:
+    runs-on: ubuntu-24.04
+    env:
+      # Baseline x86-64 like upstream, so bundled C code runs on any CPU.
+      CFLAGS_x86_64_unknown_linux_gnu: "-march=x86-64 -mtune=generic"
+      SQLX_OFFLINE: "true"
+    steps:
+      - name: Install Linux dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends pkg-config libssl-dev
+
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: fast-start-server-amd64
+
+      - name: Test the changed start-up paths
+        run: cargo test -p remux-server --lib -- "addons::" playback::probe services::stream_service
+
+      - name: Build remux-server
+        run: cargo build --release -p remux-server
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push the image
+        run: |
+          mkdir image
+          cp target/release/remux-server image/
+          printf 'FROM %s\nCOPY remux-server /app/remux-server\n' "$BASE_IMAGE" > image/Dockerfile
+          tag="ghcr.io/cufee/remux:fast-start-${GITHUB_SHA::8}"
+          docker build --platform linux/amd64 -t "$tag" image
+          docker push "$tag"
+          echo "Pushed $tag" >> "$GITHUB_STEP_SUMMARY"

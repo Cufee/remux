@@ -689,14 +689,22 @@ impl StreamInfo {
             || matches!(self.torrent_identity(), Some((_, None)))
     }
 
+    /// The filename's resolution, else the one the add-on's label names on a
+    /// line of its own (Torrentio's `Torrentio\n1080p`). Many filenames carry
+    /// none: a 1080p release named `Show S01E03 Title.mp4` read as unknown,
+    /// so auto-play fell back only to releases whose resolution was unknown
+    /// too, 0-seeder torrents that never started, and skipped every healthy
+    /// 1080p one.
     pub fn resolution_tag(&self) -> Option<String> {
-        let src = self
-            .filename
-            .as_deref()
-            .or(self
-                .name
-                .as_deref())?;
-        crate::db::normalized_screen_size(&hunch::hunch(src), src)
+        self.filename
+            .iter()
+            .map(String::as_str)
+            .chain(
+                self.name
+                    .iter()
+                    .flat_map(|name| name.lines()),
+            )
+            .find_map(|src| crate::db::normalized_screen_size(&hunch::hunch(src), src))
     }
 }
 
@@ -1343,6 +1351,38 @@ mod tests {
     use axum::response::Response;
     use http::HeaderMap;
     use std::path::Path;
+
+    /// Silicon Valley 1x03's top release had no resolution in its filename
+    /// and auto-play fell back only to unlabelled 0-seeder torrents.
+    #[test]
+    fn resolution_tag_falls_back_to_the_addons_label() {
+        let info = |filename: Option<&str>, name: &str| StreamInfo {
+            filename: filename.map(str::to_string),
+            name: Some(name.to_string()),
+            ..Default::default()
+        };
+        assert_eq!(
+            info(
+                Some("Silicon Valley S01E03 Articles of Incorporation.mp4"),
+                "Torrentio\n1080p"
+            )
+            .resolution_tag()
+            .as_deref(),
+            Some("1080p")
+        );
+        assert_eq!(
+            info(None, "Torrentio\n720p")
+                .resolution_tag()
+                .as_deref(),
+            Some("720p")
+        );
+        assert_eq!(
+            info(Some("Show.S01E03.2160p.WEB-DL.mkv"), "Torrentio\n1080p")
+                .resolution_tag()
+                .as_deref(),
+            Some("2160p")
+        );
+    }
 
     #[test]
     fn only_a_reachable_hls_playlist_without_headers_is_passed_through() {

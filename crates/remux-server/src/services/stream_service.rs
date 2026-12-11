@@ -110,6 +110,21 @@ pub(crate) struct DefaultStreamPrefs<'a> {
     pub continuation: Continuation<'a>,
 }
 
+impl<'a> DefaultStreamPrefs<'a> {
+    /// The language the user set for audio, else the title's own.
+    pub fn viewer_language(&self) -> Option<&'a str> {
+        self.user_cfg
+            .audio_language_preference
+            .as_deref()
+            .filter(|language| {
+                !language
+                    .trim()
+                    .is_empty()
+            })
+            .or(self.original_language)
+    }
+}
+
 /// What the user last got another episode of the show from: the add-on's
 /// `bingeGroup` (per series) and, for add-ons that send none, the torrent
 /// info hash (per season).
@@ -175,6 +190,9 @@ pub(crate) struct StreamService {
     /// A stream the user picked plays itself or fails: no other release is
     /// probed alongside or after it (`RemuxNoFallback`).
     pub no_fallback: bool,
+    /// `DefaultStreamPrefs::viewer_language`, read in `load`: auto-play's
+    /// fallbacks try releases in it first.
+    viewer_language: Option<String>,
     // Populated by resolve()
     group: Option<(Uuid, String, Vec<db::Media>)>,
     stream: Option<db::Media>,
@@ -184,13 +202,22 @@ pub(crate) struct StreamService {
     group_pools: std::collections::HashMap<Uuid, Vec<db::Media>>,
 }
 
-/// What auto-play falls back to, best first: by resolution, then torrents by
-/// seeders, then by release quality. A torrent stands in only if its swarm
-/// can deliver, and by quality alone remux packs with a handful of seeders
-/// went ahead of encodes with hundreds and timed out.
-fn quality_ordered_probe_pool(streams: &[db::Media]) -> Vec<db::Media> {
+/// What auto-play falls back to, best first: releases not known to lack
+/// `viewer_language`, then by resolution, then torrents by seeders, then by
+/// release quality. A torrent stands in only if its swarm can deliver, and
+/// by quality alone remux packs with a handful of seeders went ahead of
+/// encodes with hundreds and timed out.
+fn quality_ordered_probe_pool(
+    streams: &[db::Media],
+    viewer_language: Option<&str>,
+) -> Vec<db::Media> {
     let mut pool = streams.to_vec();
     pool.sort_by_cached_key(|stream| {
+        let speaks = viewer_language.is_none()
+            || crate::device_profile::speaks_language(
+                &api::MediaSourceInfo::from(stream.clone()),
+                viewer_language,
+            );
         let (resolution, quality) = stream.quality_weight();
         let seeders = stream
             .stream_info
@@ -198,7 +225,7 @@ fn quality_ordered_probe_pool(streams: &[db::Media]) -> Vec<db::Media> {
             .filter(|si| si.is_p2p())
             .and_then(|si| si.seeders)
             .unwrap_or(0);
-        std::cmp::Reverse((resolution, seeders, quality))
+        std::cmp::Reverse((speaks, resolution, seeders, quality))
     });
     pool
 }
@@ -250,9 +277,12 @@ impl StreamService {
     /// Stable: sources the key ranks equal keep their input order, which
     /// `SortMediaSourcesMode::AddonOrder` relies on. The items `same_release`
     /// marks rank first among those with the same fit, readiness and cost.
+    /// Sources known to lack `viewer_language` (see
+    /// `MediaSourceSortKey::with_viewer_language`) rank below the rest.
     pub fn rank_sources<T>(
         items: &mut [T],
         ranking: crate::device_profile::SourceRankingContext<'_>,
+        viewer_language: Option<&str>,
         same_release: impl Fn(&T) -> bool,
         describe: impl Fn(&T) -> (api::MediaSourceInfo, bool),
     ) {
@@ -261,7 +291,8 @@ impl StreamService {
             std::cmp::Reverse(
                 ranking
                     .sort_key(&info, allow_subtitle_extraction)
-                    .with_same_release(ranking.mode, same_release(item)),
+                    .with_same_release(ranking.mode, same_release(item))
+                    .with_viewer_language(&info, viewer_language),
             )
         });
     }
@@ -385,8 +416,9 @@ impl StreamService {
             })
             .unwrap_or(sources.len());
         let (groups, streams) = sources.split_at_mut(split);
-        Self::rank_sources(groups, ranking, &same_release, &describe);
-        Self::rank_sources(streams, ranking, &same_release, &describe);
+        let viewer_language = prefs.viewer_language();
+        Self::rank_sources(groups, ranking, viewer_language, &same_release, &describe);
+        Self::rank_sources(streams, ranking, viewer_language, &same_release, &describe);
         extraction
     }
 
@@ -401,6 +433,7 @@ impl StreamService {
             sort_groups: false,
             list_grouped: false,
             no_fallback: false,
+            viewer_language: None,
             group: None,
             stream: None,
             streams: vec![],
@@ -418,6 +451,9 @@ impl StreamService {
         ranking: Option<SourceRankingContext<'_>>,
         prefs: DefaultStreamPrefs<'_>,
     ) -> anyhow::Result<()> {
+        self.viewer_language = prefs
+            .viewer_language()
+            .map(str::to_string);
         let server_config = db::Settings::get_config_or_default(
             &self
                 .ctx
@@ -1092,7 +1128,11 @@ impl StreamService {
             // real-probes the one PlaybackInfo will list first, since that
             // is the one auto-play plays. Probe fallback tries siblings best
             // filename quality first.
-            probe_pool = quality_ordered_probe_pool(&all_streams);
+            probe_pool = quality_ordered_probe_pool(
+                &all_streams,
+                self.viewer_language
+                    .as_deref(),
+            );
             all_streams
         };
 
@@ -2837,6 +2877,89 @@ mod tests {
         );
     }
 
+    /// John's recommended release was a Russian dub with one English track;
+    /// one with no English at all must not be the automatic pick.
+    #[tokio::test]
+    async fn rank_media_sources_puts_a_dub_without_the_viewers_language_last() {
+        use crate::integration_test::{authenticated_server, insert_test_source};
+
+        let (_server, guard, _token) = authenticated_server().await;
+        let ctx = &guard.0;
+        let release = |mut media: db::Media, filename: &str, languages: &[&str]| {
+            media.probe_data = None;
+            let si = media
+                .stream_info
+                .as_mut()
+                .unwrap();
+            si.filename = Some(filename.to_string());
+            si.languages = languages
+                .iter()
+                .map(|l| l.to_string())
+                .collect();
+            media
+        };
+        let dub = release(
+            insert_test_source(ctx).await,
+            "Show.S01E02.2160p.BluRay.x265-GROUP.mkv",
+            &["rus"],
+        );
+        let untagged = release(
+            insert_test_source(ctx).await,
+            "Show.S01E02.1080p.WEB-DL.x264-GROUP.mkv",
+            &[],
+        );
+        let ranking = SourceRankingContext {
+            permissions: Default::default(),
+            mode: remux_sdks::remux::SortMediaSourcesMode::Best,
+            device_profile: None,
+            is_4k_capable: true,
+            subtitle_mode: Default::default(),
+            explicit_subtitle_index: None,
+            max_bitrate: None,
+        };
+        let order = async |user_cfg: &api::UserConfiguration,
+                           original: Option<&str>| {
+            let prefs = DefaultStreamPrefs {
+                user_cfg,
+                server_metadata_language: None,
+                original_language: original,
+                requested_audio: None,
+                requested_subtitle: None,
+                remembered_audio: None,
+                remembered_subtitle: None,
+                remembered_languages: &Default::default(),
+                continuation: Default::default(),
+            };
+            let mut sources = vec![dub.clone(), untagged.clone()];
+            StreamService::rank_media_sources(&ctx.db, &mut sources, ranking, prefs)
+                .await;
+            sources
+                .into_iter()
+                .map(|s| s.id)
+                .collect::<Vec<_>>()
+        };
+        let none = api::UserConfiguration::default();
+        assert_eq!(
+            order(&none, None).await,
+            vec![dub.id, untagged.id],
+            "without a language the better release wins"
+        );
+        assert_eq!(
+            order(&none, Some("en")).await,
+            vec![untagged.id, dub.id],
+            "a Russian-only release of an English show ranks last"
+        );
+        let russian = api::UserConfiguration {
+            audio_language_preference: Some("rus".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            order(&russian, Some("en")).await,
+            vec![dub.id, untagged.id],
+            "the user's audio language outranks the title's"
+        );
+    }
+
     /// A source that continues what the user got another episode from (its
     /// binge group, else its torrent) ranks first among sources that fit, are
     /// ready and cost alike, but never above a ready one, and not in Quality
@@ -3105,7 +3228,7 @@ mod tests {
             .map(|stream| stream.id)
             .collect();
 
-        let probe_pool = quality_ordered_probe_pool(&original);
+        let probe_pool = quality_ordered_probe_pool(&original, None);
         let candidate_ids: Vec<_> = original
             .iter()
             .map(|stream| stream.id)
@@ -3143,7 +3266,7 @@ mod tests {
             torrent("Show.S01E08.720p.BluRay.x264.mkv", Some(900)),
             torrent("Show.S01E08.1080p.BluRay.x265-RARBG.mp4", Some(754)),
         ];
-        let probe_ids: Vec<_> = quality_ordered_probe_pool(&torrents)
+        let probe_ids: Vec<_> = quality_ordered_probe_pool(&torrents, None)
             .iter()
             .map(|stream| stream.id)
             .collect();

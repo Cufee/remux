@@ -993,6 +993,9 @@ pub struct MediaSourceRank {
 pub struct MediaSourceSortKey {
     /// Every mode puts a source that needs a turned-off step last.
     allowed: bool,
+    /// Not known to lack the viewer's audio language: a release whose
+    /// tracks, add-on or name list other languages only can't be followed.
+    speaks_viewer_language: bool,
     resolution_fit: u8,
     /// Not a torrent too thinly seeded to start in seconds. A 10-seeder 4K
     /// upscale listed above a 462-seeder 1080p release never played.
@@ -1035,6 +1038,59 @@ impl MediaSourceSortKey {
         self.same_release = same_release && mode != SortMediaSourcesMode::Quality;
         self
     }
+
+    /// Ranks a source known to lack the viewer's audio language
+    /// ([`speaks_language`]) below the rest.
+    pub fn with_viewer_language(
+        mut self,
+        source: &MediaSourceInfo,
+        language: Option<&str>,
+    ) -> Self {
+        self.speaks_viewer_language = speaks_language(source, language);
+        self
+    }
+}
+
+/// Whether `source` can be heard in `language` (any tag Jellyfin accepts,
+/// e.g. "en", "eng" or "zh-CN"): it has that audio, lists more audio than it
+/// names, or says nothing about its audio. Without a language every source
+/// can.
+pub fn speaks_language(source: &MediaSourceInfo, language: Option<&str>) -> bool {
+    // "zh-CN" is Chinese; "fil" has no two-letter code and stays itself.
+    let base = |code: &str| {
+        let primary = code
+            .split(['-', '_'])
+            .next()
+            .unwrap_or_default()
+            .trim()
+            .to_lowercase();
+        remux_sdks::remux::lang_to_two_letter(&primary)
+            .or((!primary.is_empty()).then_some(primary))
+    };
+    let Some(wanted) = language.and_then(base) else {
+        return true;
+    };
+    let listed = source
+        .remux
+        .as_ref()
+        .and_then(|remux| {
+            remux
+                .release
+                .as_ref()
+        })
+        .map(|release| {
+            release
+                .audio_languages
+                .as_slice()
+        })
+        .unwrap_or_default();
+    listed.is_empty()
+        || listed
+            .iter()
+            .any(|code| {
+                matches!(code.as_str(), "mul" | "und")
+                    || base(code).as_deref() == Some(wanted.as_str())
+            })
 }
 
 /// All inputs used to rank sources for this request. `max_bitrate` is the
@@ -1225,6 +1281,7 @@ impl MediaSourceRank {
         if mode == SortMediaSourcesMode::AddonOrder {
             return MediaSourceSortKey {
                 allowed: !self.forbidden,
+                speaks_viewer_language: true,
                 resolution_fit,
                 swarm_can_start,
                 ready: self.cached || self.direct,
@@ -1235,6 +1292,7 @@ impl MediaSourceRank {
         }
         MediaSourceSortKey {
             allowed: !self.forbidden,
+            speaks_viewer_language: true,
             resolution_fit,
             swarm_can_start,
             ready: self.cached || self.direct,
@@ -4394,6 +4452,7 @@ mod tests {
                 crate::services::StreamService::rank_sources(
                     &mut sources,
                     ranking,
+                    None,
                     |_| false,
                     |(_, source)| (source.clone(), false),
                 );
@@ -4701,6 +4760,7 @@ mod tests {
         crate::services::StreamService::rank_sources(
             &mut ranked,
             ranking,
+            None,
             |_| false,
             |index| {
                 (

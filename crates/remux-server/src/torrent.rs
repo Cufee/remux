@@ -162,6 +162,12 @@ impl TorrentManager {
                 // 8 runs out with a few hedged probes, a player and the warm
                 // streams of `warm`, and then downloads stall.
                 runtime_worker_threads: Some(64),
+                // Each torrent's peer slots cover connection attempts as well
+                // as live peers. Behind the VPN most addresses a swarm hands
+                // out never answer, and with librqbit's default of 128 the
+                // attempts held every slot: a 1611-peer swarm sat at 9 live,
+                // 119 connecting and 1310 queued.
+                peer_limit: Some(400),
                 connect: Some(ConnectionOptions {
                     // A peer that has not answered in 3 s rarely does. The
                     // default of 10 s holds a connection slot that long for

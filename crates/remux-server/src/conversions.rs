@@ -130,6 +130,154 @@ fn video_range_from_type(t: Option<&api::VideoRangeType>) -> Option<api::VideoRa
     }
 }
 
+/// The release behind `info`, built from what its add-on listed. Video facts
+/// come from `info`'s video track when it has one, else from the release name.
+/// `remembered` and `standby` are left for the caller, which knows them.
+pub(crate) fn release_of(
+    si: &crate::stream::StreamInfo,
+    info: &api::MediaSourceInfo,
+) -> api::MediaSourceRelease {
+    let guess;
+    let video = match info.video_stream() {
+        Some(video) => Some(video),
+        None => {
+            guess = si
+                .release_name()
+                .map(guess_media_source_from_filename);
+            guess
+                .as_ref()
+                .and_then(|g| {
+                    g.media_streams
+                        .iter()
+                        .find(|s| s.type_ == api::MediaStreamType::Video)
+                })
+        }
+    };
+    let kind = match &si.descriptor {
+        StreamDescriptor::Torrent { .. } => Some(api::ReleaseKind::Torrent),
+        StreamDescriptor::Http { .. } | StreamDescriptor::Opendal { .. } => {
+            Some(api::ReleaseKind::Web)
+        }
+        StreamDescriptor::Local(_) | StreamDescriptor::Rtsp { .. } => None,
+    };
+    api::MediaSourceRelease {
+        addon: si
+            .source
+            .clone(),
+        host: (kind == Some(api::ReleaseKind::Web))
+            .then(|| web_host(si))
+            .flatten(),
+        kind,
+        // The width names the class: a cropped 1080p film is 1920x804.
+        // A width too small for any class stays unknown; the name doesn't
+        // overrule a measurement.
+        resolution: match video.and_then(|v| v.width) {
+            Some(width) => u32::try_from(width)
+                .ok()
+                .and_then(crate::db::resolution_class_for_width)
+                .map(str::to_owned),
+            None => si.resolution_tag(),
+        },
+        hdr: video
+            .and_then(|v| {
+                v.video_range_type
+                    .as_ref()
+            })
+            .and_then(|range| {
+                use api::VideoRangeType as R;
+                match range {
+                    R::Dovi
+                    | R::DoviWithHdr10
+                    | R::DoviWithHlg
+                    | R::DoviWithSdr
+                    | R::DoviWithEl
+                    | R::DoviWithHdr10Plus
+                    | R::DoviWithElHdr10Plus => Some(api::ReleaseHdr::Dv),
+                    R::Hdr10Plus => Some(api::ReleaseHdr::Hdr10Plus),
+                    R::Hdr10 => Some(api::ReleaseHdr::Hdr10),
+                    R::Hlg => Some(api::ReleaseHdr::Hlg),
+                    R::Sdr | R::Other => None,
+                }
+            }),
+        video_codec: video.and_then(|v| {
+            v.codec
+                .clone()
+        }),
+        size_bytes: info
+            .size
+            .or(si.size),
+        seeders: si.seeders,
+        bitrate_estimate: info
+            .bitrate
+            .or_else(|| {
+                size_over_runtime(
+                    info.size
+                        .or(si.size),
+                    info.run_time_ticks,
+                )
+            }),
+        probed: matches!(
+            info.remux
+                .as_ref()
+                .and_then(|r| r.source),
+            Some(api::ProbeOrigin::Ffprobe | api::ProbeOrigin::RemuxDb)
+        ),
+        remembered: false,
+        standby: false,
+    }
+}
+
+/// Bits per second for a file of `size` bytes that plays for `ticks`.
+pub(crate) fn size_over_runtime(size: Option<i64>, ticks: Option<i64>) -> Option<i64> {
+    let size = size.filter(|&size| size > 0)?;
+    let secs = common::ticks_to_seconds(ticks?);
+    (secs > 0.0).then(|| ((size as f64 * 8.0) / secs).round() as i64)
+}
+
+/// Where a web link is served from: the host tag its add-on puts first in the
+/// description (HdHub's `[PixelDrain] [💾 2.7GB] …`), else the URL's domain.
+fn web_host(si: &crate::stream::StreamInfo) -> Option<String> {
+    let tagged = si
+        .description
+        .as_deref()
+        .and_then(|d| {
+            d.lines()
+                .next()
+        })
+        .and_then(|line| line.strip_prefix('['))
+        .and_then(|rest| rest.split_once(']'))
+        .map(|(tag, _)| tag.trim())
+        .filter(|tag| !tag.is_empty() && !tag.starts_with('💾'));
+    if let Some(tag) = tagged {
+        return Some(tag.to_owned());
+    }
+    let url = url::Url::parse(
+        si.descriptor
+            .as_http_url()?,
+    )
+    .ok()?;
+    let host = url.host()?;
+    let url::Host::Domain(domain) = host else {
+        return Some(host.to_string());
+    };
+    // The registered domain: `cdn.example.co.uk` is `example.co.uk`, and a
+    // bucket id before `r2.cloudflarestorage.com` drops off.
+    let labels: Vec<&str> = domain
+        .trim_end_matches('.')
+        .split('.')
+        .collect();
+    let keep = match labels.as_slice() {
+        [.., second, _] if second.len() <= 3 => 3,
+        _ => 2,
+    };
+    Some(
+        labels[labels
+            .len()
+            .saturating_sub(keep)..]
+            .join("."),
+    )
+}
+
 pub(crate) fn guess_media_source_from_filename(filename: &str) -> FilenameProbeGuess {
     let parsed = hunch::hunch(filename);
     let mut media_streams = Vec::new();
@@ -307,6 +455,18 @@ pub(crate) fn apply_filename_guess(
         info.remux
             .get_or_insert_with(Default::default)
             .source = Some(api::ProbeOrigin::FilenameGuess);
+        if let Some(si) = source
+            .stream_info
+            .as_ref()
+        {
+            let release = release_of(si, info);
+            if let Some(remux) = info
+                .remux
+                .as_mut()
+            {
+                remux.release = Some(release);
+            }
+        }
     }
     estimated
 }
@@ -412,6 +572,7 @@ impl From<db::Media> for api::MediaSourceInfo {
                 .as_ref()
                 .and_then(|si| si.to_public_json()),
             source: probe_source,
+            release: None,
         });
 
         let path = Some({
@@ -535,7 +696,7 @@ impl From<db::Media> for api::MediaSourceInfo {
                 ..Default::default()
             }];
         }
-        api::MediaSourceInfo {
+        let mut info = api::MediaSourceInfo {
             id: client_id,
             e_tag: client_id,
             path,
@@ -560,7 +721,20 @@ impl From<db::Media> for api::MediaSourceInfo {
             // derived per request via `MediaSourceInfo::resolve_default_streams`;
             // stored probe data never carries them.
             ..Default::default()
+        };
+        if let Some(si) = source
+            .stream_info
+            .as_ref()
+        {
+            let release = release_of(si, &info);
+            if let Some(remux) = info
+                .remux
+                .as_mut()
+            {
+                remux.release = Some(release);
+            }
         }
+        info
     }
 }
 impl From<api::DisplayPreferencesDto> for db::JellyfinDisplayPrefsData {
@@ -1133,6 +1307,109 @@ mod tests {
         ] {
             assert_eq!(range(name), Some(expected), "{name}");
         }
+    }
+
+    /// A client labels sources from `Remux.Release` alone, so it must read the
+    /// same release the listing describes: HdHub names its host and file only
+    /// in the description, and a probe outranks what a name claims.
+    #[test]
+    fn release_of_reads_the_probe_else_the_release_name() {
+        let hdhub = crate::stream::StreamInfo {
+            descriptor: StreamDescriptor::http("https://pixeldrain.dev/api/file/abc"),
+            description: Some(
+                "[PixelDrain] [💾 2.7GB] Dune.2021.2160p.WEB-DL.DV.HDR10.HEVC.mkv\nHindi"
+                    .into(),
+            ),
+            source: Some("HdHub".into()),
+            size: Some(2_899_102_925),
+            ..Default::default()
+        };
+        let release = release_of(&hdhub, &api::MediaSourceInfo::default());
+        assert_eq!(release.kind, Some(api::ReleaseKind::Web));
+        assert_eq!(
+            release
+                .host
+                .as_deref(),
+            Some("PixelDrain")
+        );
+        assert_eq!(
+            release
+                .resolution
+                .as_deref(),
+            Some("2160p")
+        );
+        assert_eq!(release.hdr, Some(api::ReleaseHdr::Dv));
+        assert_eq!(release.size_bytes, Some(2_899_102_925));
+        assert!(!release.probed);
+
+        let no_tag = crate::stream::StreamInfo {
+            descriptor: StreamDescriptor::http(
+                "https://627377acb8894c8504c5f1d9a0b6008b.r2.cloudflarestorage.com/f.mkv",
+            ),
+            ..Default::default()
+        };
+        assert_eq!(
+            release_of(&no_tag, &api::MediaSourceInfo::default())
+                .host
+                .as_deref(),
+            Some("cloudflarestorage.com")
+        );
+
+        // The name says 720p HDR10; the probe found a cropped 1080p SDR file.
+        let torrent = crate::stream::StreamInfo {
+            descriptor: StreamDescriptor::Torrent {
+                info_hash: "e3f405ec9e3e2cdd3fdf6ddb78bb992e919d295e".into(),
+                file_hint: None,
+                file_idx: None,
+                trackers: Vec::new(),
+            },
+            filename: Some("Movie.2021.720p.HDR10.x265.mkv".into()),
+            source: Some("Torrentio".into()),
+            seeders: Some(499),
+            ..Default::default()
+        };
+        let probed = api::MediaSourceInfo {
+            media_streams: vec![api::MediaStream {
+                type_: api::MediaStreamType::Video,
+                codec: Some("h264".into()),
+                width: Some(1920),
+                height: Some(804),
+                video_range_type: Some(api::VideoRangeType::Sdr),
+                ..Default::default()
+            }],
+            remux: Some(api::MediaSourceRemuxInfo {
+                source: Some(api::ProbeOrigin::Ffprobe),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let release = release_of(&torrent, &probed);
+        assert_eq!(release.kind, Some(api::ReleaseKind::Torrent));
+        assert_eq!(release.host, None);
+        assert_eq!(
+            release
+                .resolution
+                .as_deref(),
+            Some("1080p")
+        );
+        assert_eq!(release.hdr, None);
+        assert_eq!(
+            release
+                .video_codec
+                .as_deref(),
+            Some("h264")
+        );
+        assert_eq!(release.seeders, Some(499));
+        assert!(release.probed);
+        // The client reads these keys; SDR is an explicit null.
+        let json = serde_json::to_value(&release).unwrap();
+        assert_eq!(json["Kind"], "torrent");
+        assert_eq!(json["Hdr"], serde_json::Value::Null);
+        assert!(
+            json.get("Hdr")
+                .is_some()
+        );
+        assert_eq!(json["Probed"], true);
     }
 
     #[test]

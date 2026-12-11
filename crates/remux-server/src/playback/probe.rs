@@ -1481,6 +1481,16 @@ fn probe_fallback_key(stream: Uuid) -> String {
     format!("probe_fallback:{stream}")
 }
 
+/// The release a recent probe of `stream` fell back to, while remembered.
+pub(crate) fn remembered_fallback_id(
+    store: &remux_utils::Store,
+    stream: Uuid,
+) -> Option<Uuid> {
+    store
+        .get::<Uuid>(probe_fallback_key(stream))
+        .map(|id| *id)
+}
+
 /// The stream's saved probe, when it can be served as is.
 async fn cached_probe(
     stream: &db::Media,

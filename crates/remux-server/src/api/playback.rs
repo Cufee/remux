@@ -201,6 +201,23 @@ fn apply_item_runtime_fallback(
     source.run_time_ticks = item_runtime_seconds
         .filter(|seconds| *seconds > 0)
         .and_then(|seconds| seconds.to_ticks(TickUnit::Seconds));
+    if let Some(release) = source
+        .remux
+        .as_mut()
+        .and_then(|remux| {
+            remux
+                .release
+                .as_mut()
+        })
+        && release
+            .bitrate_estimate
+            .is_none()
+    {
+        release.bitrate_estimate = crate::conversions::size_over_runtime(
+            release.size_bytes,
+            source.run_time_ticks,
+        );
+    }
 }
 
 fn playback_original_language(

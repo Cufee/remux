@@ -3512,6 +3512,58 @@ pub enum ProbeOrigin {
 pub struct MediaSourceRemuxInfo {
     pub provider_info: Option<serde_json::Value>,
     pub source: Option<ProbeOrigin>,
+    pub release: Option<MediaSourceRelease>,
+}
+
+/// How a source's bytes arrive.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReleaseKind {
+    Torrent,
+    Web,
+}
+
+/// A release's dynamic range, `None` for SDR or unknown. Every Dolby Vision
+/// profile is `Dv`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ReleaseHdr {
+    #[serde(rename = "dv")]
+    Dv,
+    #[serde(rename = "hdr10")]
+    Hdr10,
+    #[serde(rename = "hdr10+")]
+    Hdr10Plus,
+    #[serde(rename = "hlg")]
+    Hlg,
+}
+
+/// What a client needs to label a source and choose between sources without
+/// parsing its `Name`. Video facts are the probe's when `probed`, else what
+/// the release name says.
+#[dto]
+pub struct MediaSourceRelease {
+    /// The add-on that listed the release, e.g. "Torrentio".
+    pub addon: Option<String>,
+    pub kind: Option<ReleaseKind>,
+    /// Where a web link is served from, e.g. "PixelDrain".
+    pub host: Option<String>,
+    /// "2160p", "1080p", "720p", "480p" or "360p".
+    pub resolution: Option<String>,
+    /// `null` for SDR or unknown.
+    #[serialize_always]
+    pub hdr: Option<ReleaseHdr>,
+    /// As ffprobe names it, e.g. "hevc".
+    pub video_codec: Option<String>,
+    pub size_bytes: Option<i64>,
+    pub seeders: Option<i64>,
+    /// Bits per second: the probe's, else the size over the runtime.
+    pub bitrate_estimate: Option<i64>,
+    /// The facts come from ffprobe or RemuxDB, not the release name.
+    pub probed: bool,
+    /// The release that played when this pick last failed its probe.
+    pub remembered: bool,
+    /// A torrent kept warm to switch to if the playing one stalls.
+    pub standby: bool,
 }
 
 impl MediaSourceInfo {

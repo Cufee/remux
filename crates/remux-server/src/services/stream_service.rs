@@ -7,7 +7,7 @@ use crate::{
     ids::{ItemId, StreamGroupId, UserId},
     playback::probe::{
         ProbeOutcome, ProbeTimeouts, is_rejected_master_playlist, probe_stream,
-        resolve_stream_root,
+        remembered_fallback_id, resolve_stream_root,
     },
 };
 use remux_sdks::{remux::StreamFilter, remuxdb};
@@ -36,9 +36,14 @@ pub(crate) struct ProbeResult {
 fn hls_passthrough_source(stream: &db::Media) -> api::MediaSourceInfo {
     let mut source = api::MediaSourceInfo::from(stream.clone());
     source.container = Some(api::VideoContainer::Other("hls".to_string()));
+    let release = source
+        .remux
+        .take()
+        .and_then(|remux| remux.release);
     source.remux = Some(api::MediaSourceRemuxInfo {
         provider_info: None,
         source: Some(remux_sdks::remux::ProbeOrigin::Passthrough),
+        release,
     });
     source
 }
@@ -1506,7 +1511,29 @@ impl StreamService {
                     .as_ref()
                     .and_then(|si| si.to_public_json()),
                 source: probe_source,
+                release: None,
             });
+            if let Some(si) = effective_stream
+                .stream_info
+                .as_ref()
+            {
+                let release = api::MediaSourceRelease {
+                    remembered: effective_stream.id != stream.id
+                        && remembered_fallback_id(
+                            &self
+                                .ctx
+                                .store,
+                            stream.id,
+                        ) == Some(effective_stream.id),
+                    ..crate::conversions::release_of(si, &source)
+                };
+                if let Some(remux) = source
+                    .remux
+                    .as_mut()
+                {
+                    remux.release = Some(release);
+                }
+            }
 
             self.submit_to_remuxdb(
                 &probe_cfg,

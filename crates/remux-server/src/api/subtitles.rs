@@ -2550,6 +2550,7 @@ mod tests {
             remux: Some(api::MediaSourceRemuxInfo {
                 source: Some(api::ProbeOrigin::Ffprobe),
                 provider_info: Some(serde_json::json!({"filename": "Movie.mkv"})),
+                release: None,
             }),
             ..Default::default()
         };
@@ -2616,6 +2617,7 @@ mod tests {
             remux: Some(api::MediaSourceRemuxInfo {
                 source: Some(api::ProbeOrigin::Ffprobe),
                 provider_info: Some(serde_json::json!({"filename": "Movie.mkv"})),
+                release: None,
             }),
             ..Default::default()
         };
@@ -2687,6 +2689,7 @@ mod tests {
                     provider_info: Some(
                         serde_json::json!({"filename": "Movie.2026.mkv"}),
                     ),
+                    release: None,
                 }),
                 ..Default::default()
             },

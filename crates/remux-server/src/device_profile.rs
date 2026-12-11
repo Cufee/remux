@@ -4215,6 +4215,7 @@ mod tests {
         source.remux = Some(remux_sdks::remux::MediaSourceRemuxInfo {
             provider_info: info.to_public_json(),
             source: None,
+            release: None,
         });
         source
     }

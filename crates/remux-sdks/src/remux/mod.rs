@@ -3567,6 +3567,26 @@ pub struct MediaSourceRelease {
     pub remembered: bool,
     /// A torrent kept warm to switch to if the playing one stalls.
     pub standby: bool,
+    /// The release's audio languages (ISO 639-2/B, e.g. "eng"), in track
+    /// order: the probe's tracks when `probed`, else what the add-on and the
+    /// release name say. "mul" marks more audio than listed and "und" an
+    /// untagged track. Empty when unknown.
+    pub audio_languages: Vec<String>,
+    /// The probe's audio tracks, or the one the release name describes.
+    pub audio_tracks: Vec<ReleaseAudioTrack>,
+}
+
+/// One audio track of a release.
+#[dto]
+pub struct ReleaseAudioTrack {
+    /// The track's index in `MediaStreams`, when probed.
+    pub index: Option<i64>,
+    pub language: Option<String>,
+    /// As ffprobe names it, e.g. "eac3".
+    pub codec: Option<String>,
+    pub channels: Option<i64>,
+    pub channel_layout: Option<String>,
+    pub title: Option<String>,
 }
 
 impl MediaSourceInfo {

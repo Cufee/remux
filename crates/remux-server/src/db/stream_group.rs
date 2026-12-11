@@ -793,7 +793,7 @@ impl StreamGroup {
 /// `mul` / `und` are kept: they mark more audio than listed ("MULTi", "Dual
 /// Audio"). Subtitle tags (e.g. "VOSTFR") are hunch's subtitle languages and
 /// don't count.
-fn release_name_audio_languages(info: &StreamInfo) -> Vec<String> {
+pub(crate) fn release_name_audio_languages(info: &StreamInfo) -> Vec<String> {
     let Some(raw) = info
         .filename
         .as_deref()

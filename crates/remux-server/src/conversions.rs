@@ -160,7 +160,7 @@ pub(crate) fn release_of(
         }
         StreamDescriptor::Local(_) | StreamDescriptor::Rtsp { .. } => None,
     };
-    api::MediaSourceRelease {
+    let mut release = api::MediaSourceRelease {
         addon: si
             .source
             .clone(),
@@ -224,7 +224,95 @@ pub(crate) fn release_of(
         ),
         remembered: false,
         standby: false,
+        audio_languages: Vec::new(),
+        audio_tracks: Vec::new(),
+    };
+    let probed_audio: Vec<&api::MediaStream> = if release.probed {
+        info.media_streams
+            .iter()
+            .filter(|s| s.type_ == api::MediaStreamType::Audio)
+            .collect()
+    } else {
+        Vec::new()
+    };
+    if release.probed && !probed_audio.is_empty() {
+        release.audio_tracks = probed_audio
+            .iter()
+            .map(|s| api::ReleaseAudioTrack {
+                index: Some(s.index),
+                language: s
+                    .language
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|language| !language.is_empty())
+                    .map(remux_sdks::remux::normalize_lang_code),
+                codec: s
+                    .codec
+                    .clone(),
+                channels: s.channels,
+                channel_layout: s
+                    .channel_layout
+                    .clone(),
+                title: s
+                    .title
+                    .clone(),
+            })
+            .collect();
+        for language in release
+            .audio_tracks
+            .iter()
+            .map(|t| {
+                // An untagged track could be any language: "und" keeps the
+                // release from counting as known to lack the viewer's.
+                t.language
+                    .clone()
+                    .unwrap_or_else(|| "und".to_string())
+            })
+        {
+            if !release
+                .audio_languages
+                .contains(&language)
+            {
+                release
+                    .audio_languages
+                    .push(language);
+            }
+        }
+    } else {
+        // Both: an add-on that says "fre" for a MULTi.FRENCH release lists
+        // only the dub it was asked about.
+        release.audio_languages = si
+            .languages
+            .iter()
+            .cloned()
+            .chain(crate::db::release_name_audio_languages(si))
+            .map(|code| remux_sdks::remux::normalize_lang_code(&code))
+            .fold(Vec::new(), |mut codes, code| {
+                if !codes.contains(&code) {
+                    codes.push(code);
+                }
+                codes
+            });
+        let guessed = si
+            .release_name()
+            .map(guess_media_source_from_filename);
+        release.audio_tracks = guessed
+            .iter()
+            .flat_map(|g| {
+                g.media_streams
+                    .iter()
+            })
+            .filter(|s| s.type_ == api::MediaStreamType::Audio)
+            .map(|s| api::ReleaseAudioTrack {
+                codec: s
+                    .codec
+                    .clone(),
+                channels: s.channels,
+                ..Default::default()
+            })
+            .collect();
     }
+    release
 }
 
 /// Bits per second for a file of `size` bytes that plays for `ticks`.
@@ -1317,7 +1405,11 @@ mod tests {
         let hdhub = crate::stream::StreamInfo {
             descriptor: StreamDescriptor::http("https://pixeldrain.dev/api/file/abc"),
             description: Some(
-                "[PixelDrain] [💾 2.7GB] Dune.2021.2160p.WEB-DL.DV.HDR10.HEVC.mkv\nHindi"
+                "[PixelDrain] [💾 2.7GB] Dune.2021.2160p.WEB-DL.DV.HDR10.HEVC.Hindi-English.DDP5.1.mkv\nHindi"
+                    .into(),
+            ),
+            name: Some(
+                "HdHub 2160p\n[PixelDrain] [💾 2.7GB] Dune.2021.2160p.WEB-DL.DV.HDR10.HEVC.Hindi-English.DDP5.1.mkv\nHindi"
                     .into(),
             ),
             source: Some("HdHub".into()),
@@ -1341,6 +1433,14 @@ mod tests {
         assert_eq!(release.hdr, Some(api::ReleaseHdr::Dv));
         assert_eq!(release.size_bytes, Some(2_899_102_925));
         assert!(!release.probed);
+        assert_eq!(release.audio_languages, ["hin", "eng"]);
+        assert_eq!(
+            release
+                .audio_tracks
+                .len(),
+            1
+        );
+        assert_eq!(release.audio_tracks[0].channels, Some(6));
 
         let no_tag = crate::stream::StreamInfo {
             descriptor: StreamDescriptor::http(
@@ -1369,14 +1469,34 @@ mod tests {
             ..Default::default()
         };
         let probed = api::MediaSourceInfo {
-            media_streams: vec![api::MediaStream {
-                type_: api::MediaStreamType::Video,
-                codec: Some("h264".into()),
-                width: Some(1920),
-                height: Some(804),
-                video_range_type: Some(api::VideoRangeType::Sdr),
-                ..Default::default()
-            }],
+            media_streams: vec![
+                api::MediaStream {
+                    type_: api::MediaStreamType::Video,
+                    codec: Some("h264".into()),
+                    width: Some(1920),
+                    height: Some(804),
+                    video_range_type: Some(api::VideoRangeType::Sdr),
+                    ..Default::default()
+                },
+                // b7b23bf1, the release John got: four Russian dubs, then English.
+                api::MediaStream {
+                    type_: api::MediaStreamType::Audio,
+                    index: 1,
+                    language: Some("rus".into()),
+                    codec: Some("ac3".into()),
+                    channels: Some(6),
+                    ..Default::default()
+                },
+                api::MediaStream {
+                    type_: api::MediaStreamType::Audio,
+                    index: 5,
+                    language: Some("eng".into()),
+                    codec: Some("dts".into()),
+                    channels: Some(6),
+                    channel_layout: Some("5.1(side)".into()),
+                    ..Default::default()
+                },
+            ],
             remux: Some(api::MediaSourceRemuxInfo {
                 source: Some(api::ProbeOrigin::Ffprobe),
                 ..Default::default()
@@ -1401,6 +1521,23 @@ mod tests {
         );
         assert_eq!(release.seeders, Some(499));
         assert!(release.probed);
+        assert_eq!(release.audio_languages, ["rus", "eng"]);
+        assert_eq!(
+            release
+                .audio_tracks
+                .iter()
+                .map(|t| (
+                    t.index,
+                    t.codec
+                        .as_deref(),
+                    t.channels
+                ))
+                .collect::<Vec<_>>(),
+            [
+                (Some(1), Some("ac3"), Some(6)),
+                (Some(5), Some("dts"), Some(6))
+            ]
+        );
         // The client reads these keys; SDR is an explicit null.
         let json = serde_json::to_value(&release).unwrap();
         assert_eq!(json["Kind"], "torrent");

@@ -354,7 +354,7 @@ fn StreamingProbePanel() -> Element {
                 }
                 div { class: "field",
                     label { class: "field-label", r#for: "max-fallback", "Max stream retries" }
-                    div { class: "field-hint", "How many alternative streams to try before returning an error." }
+                    div { class: "field-hint", "How many alternative streams of each kind (web link, torrent) to try before returning an error." }
                     input {
                         id: "max-fallback",
                         r#type: "number",

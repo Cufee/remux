@@ -1702,11 +1702,17 @@ fn select_candidates(
     // primary's kind: a web host that is down or refuses the link (403, 5xx,
     // a placeholder playlist) would otherwise end playback while torrents of
     // the same release sit below it, and the reverse for a dead swarm.
-    // `probe_with_fallback` runs the two kinds side by side. A stream
-    // group's cascade (restrict_resolution=false) keeps to the primary's
-    // kind: running both would let a later group's release win over the
-    // group the user's order put first.
-    if !restrict_resolution {
+    // `probe_with_fallback` runs the two kinds side by side, so each kind
+    // gets the configured retry cap of its own: with one shared cap, a few
+    // web links that answer 403 at once used it up before a single healthy
+    // torrent got a turn. A stream group's cascade (restrict_resolution=false)
+    // tries every release of the primary's kind and none of the other:
+    // running both would let a later group's release win over the group the
+    // user's order put first.
+    if restrict_resolution {
+        same.truncate(max_retries);
+        other.truncate(max_retries);
+    } else {
         other.clear();
     }
     let mut same_turn = false;
@@ -1720,13 +1726,6 @@ fn select_candidates(
                 .pop_front()
                 .or_else(|| same.pop_front()),
         }
-    })
-    // In group-cascade mode (restrict_resolution=false) try all candidates;
-    // otherwise honour the configured retry cap.
-    .take(if restrict_resolution {
-        max_retries
-    } else {
-        usize::MAX
     })
     .filter_map(|c| {
         let url = c
@@ -2742,25 +2741,35 @@ mod probe_tests {
             .collect();
         assert_eq!(ids, vec![other.id, p2p.id]);
 
-        // The retry cap is shared, and the other kind gets its turn within it
-        // however many releases of the primary's kind are listed.
+        // Each kind has a retry cap of its own: dead web links listed first
+        // never use up the turns of the torrents below them.
         let mut all = vec![primary.clone()];
         all.extend((0..3).map(|i| http_media(&format!("http://s{i}.example.com"))));
-        all.push(p2p.clone());
+        let torrents: Vec<_> = (0..3)
+            .map(|_| p2p_media())
+            .collect();
+        all.extend(
+            torrents
+                .iter()
+                .cloned(),
+        );
         let result = select_candidates(&primary, &all, true, 2, true, 3000);
         let ids: Vec<_> = result
             .iter()
             .map(|(m, _)| m.id)
             .collect();
-        assert_eq!(ids, vec![all[1].id, p2p.id]);
+        assert_eq!(
+            ids,
+            vec![all[1].id, torrents[0].id, all[2].id, torrents[1].id]
+        );
 
         // A stream group's cascade keeps to the primary's kind.
         let result = select_candidates(&primary, &all, true, 10, false, 3000);
-        assert!(
-            result
-                .iter()
-                .all(|(m, _)| m.id != p2p.id)
-        );
+        let ids: Vec<_> = result
+            .iter()
+            .map(|(m, _)| m.id)
+            .collect();
+        assert_eq!(ids, vec![all[1].id, all[2].id, all[3].id]);
     }
 
     #[test]

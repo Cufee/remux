@@ -1298,7 +1298,7 @@ pub fn ProbeSettingsCard(app_state: AppState) -> Element {
                         div { class: "field",
                             label { class: "field-label", r#for: "max-fallback", "Max Stream Retries" }
                             div { class: "field-hint",
-                                "How many alternative streams to try before giving up and returning an error."
+                                "How many alternative streams of each kind (web link, torrent) to try before giving up and returning an error."
                             }
                             input {
                                 id: "max-fallback",

@@ -808,7 +808,8 @@ pub struct ServerConfiguration {
     /// When probe fails, automatically try the next stream with matching resolution and type.
     #[default(Some(true))]
     pub auto_next_stream_on_probe_fail: Option<bool>,
-    /// Maximum number of alternative streams to try before giving up (default: 3).
+    /// Maximum number of alternative streams of each kind (web link, torrent)
+    /// to try before giving up (default: 3).
     #[default(Some(3_i64))]
     pub max_probe_fallback_streams: Option<i64>,
     /// Group streams at all (default true). Off ignores every stream group

@@ -1480,6 +1480,22 @@ impl AddonRuntime {
     }
 }
 
+/// How long [`AddonService::fetch_streams`] keeps waiting for the addons
+/// ranked below one that has answered with streams.
+const STREAM_ADDON_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// How long [`AddonService::store_late_streams`] waits for the slow addons.
+const LATE_STREAMS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// Held while an item's streams are fetched or stored, so two requests don't
+/// fetch the same addons and the fetch records aren't updated at once.
+static STREAM_LOCKS: KeyedLock<Uuid> = KeyedLock::new();
+
+/// Stream fetches still running: each yields its addon's rank, id and answer.
+type LateStreams = futures::stream::FuturesUnordered<
+    futures::future::BoxFuture<'static, (usize, Uuid, Result<Vec<db::Media>>)>,
+>;
+
 /// How long an addon's empty or failed stream fetch for an item is reused,
 /// at most: a minute, whatever `stream_ttl_secs` is, so raising the TTL
 /// makes fewer calls for lists that have streams without hiding a new release
@@ -4087,20 +4103,40 @@ impl AddonService {
         let addons = self
             .addons_for::<dyn StreamAddon>(media, &ctx.db, user_id)
             .await;
-        Ok(Self::fetch_streams(addons, media, ctx)
-            .await
+        use futures::StreamExt;
+        // Not for playback: list every addon's streams, slow ones included.
+        let (answered, late) = Self::fetch_streams(addons, media, ctx).await;
+        let late: Vec<_> = late
+            .collect()
+            .await;
+        Ok(answered
             .into_iter()
-            .flat_map(|(_, streams)| streams.unwrap_or_default())
+            .map(|(_, streams)| streams)
+            .chain(
+                late.into_iter()
+                    .map(|(_, _, streams)| streams),
+            )
+            .flat_map(Result::unwrap_or_default)
             .collect())
     }
 
-    /// Fetches `media`'s streams from each of `addons`, kept per addon in the
-    /// given order, with the error of an addon that failed.
+    /// Fetches `media`'s streams from each of `addons` (in priority order),
+    /// kept per addon in that order, with the error of an addon that failed.
+    ///
+    /// Once an addon has answered with streams, the addons ranked below it
+    /// get [`STREAM_ADDON_GRACE`] more and are then reported as failed for
+    /// this lookup: what they would add ranks below streams already in hand,
+    /// so a slow one (some take 15 s even to find nothing) would only hold
+    /// up playback. Their fetches keep running and are returned as the
+    /// second value, for [`Self::store_late_streams`]. Addons ranked above
+    /// every answer are always waited for.
     async fn fetch_streams(
         addons: Vec<AddonRuntime>,
         media: &db::Media,
         ctx: &AppContext,
-    ) -> Vec<(Uuid, Result<Vec<db::Media>>)> {
+    ) -> (Vec<(Uuid, Result<Vec<db::Media>>)>, LateStreams) {
+        use futures::{FutureExt, StreamExt};
+
         debug!(
             media_id = %media.id,
             media_kind = ?media.kind,
@@ -4108,24 +4144,202 @@ impl AddonService {
             "resolving streams"
         );
 
-        let tasks: Vec<_> = addons
-            .into_iter()
-            .map(|r| async move {
-                let addon_id = r
-                    .row
-                    .id;
-                let streams = Self::fetch_addon_streams(&r, media, ctx)
-                    .await
-                    .map(|streams| {
-                        streams
-                            .into_iter()
-                            .map(db::Media::from)
-                            .collect()
-                    });
-                (addon_id, streams)
+        let names: Vec<(Uuid, String)> = addons
+            .iter()
+            .map(|r| {
+                (
+                    r.row
+                        .id,
+                    r.row
+                        .name
+                        .clone(),
+                )
             })
             .collect();
-        futures::future::join_all(tasks).await
+        let mut pending: LateStreams = addons
+            .into_iter()
+            .enumerate()
+            .map(|(rank, r)| {
+                let media = media.clone();
+                let ctx = ctx.clone();
+                async move {
+                    let streams = Self::fetch_addon_streams(&r, &media, &ctx)
+                        .await
+                        .map(|streams| {
+                            streams
+                                .into_iter()
+                                .map(db::Media::from)
+                                .collect::<Vec<_>>()
+                        });
+                    (
+                        rank,
+                        r.row
+                            .id,
+                        streams,
+                    )
+                }
+                .boxed()
+            })
+            .collect();
+        let mut answers: Vec<Option<Result<Vec<db::Media>>>> = names
+            .iter()
+            .map(|_| None)
+            .collect();
+        // The best-ranked addon that answered with streams, and when the
+        // addons ranked below it stop being waited for.
+        let mut best: Option<(usize, tokio::time::Instant)> = None;
+        loop {
+            let deadline = best
+                .filter(|(best, _)| {
+                    answers
+                        .iter()
+                        .take(*best)
+                        .all(Option::is_some)
+                })
+                .map(|(_, deadline)| deadline);
+            let next = match deadline {
+                Some(deadline) => {
+                    match tokio::time::timeout_at(deadline, pending.next()).await {
+                        Ok(next) => next,
+                        Err(_) => break,
+                    }
+                }
+                None => {
+                    pending
+                        .next()
+                        .await
+                }
+            };
+            let Some((rank, _, streams)) = next else {
+                break;
+            };
+            if streams
+                .as_ref()
+                .is_ok_and(|streams| !streams.is_empty())
+                && best.is_none_or(|(best, _)| rank < best)
+            {
+                best = Some((rank, tokio::time::Instant::now() + STREAM_ADDON_GRACE));
+            }
+            answers[rank] = Some(streams);
+        }
+        let answers = names
+            .into_iter()
+            .zip(answers)
+            .map(|((id, name), answer)| {
+                let answer = answer.unwrap_or_else(|| {
+                    info!(
+                        addon = %name,
+                        title = %media.title,
+                        grace = ?STREAM_ADDON_GRACE,
+                        "stream addon still answering after a higher-ranked one returned streams, not waiting for it"
+                    );
+                    Err(anyhow!(
+                        "still answering {STREAM_ADDON_GRACE:?} after a higher-ranked addon returned streams"
+                    ))
+                });
+                (id, answer)
+            })
+            .collect();
+        (answers, pending)
+    }
+
+    /// Stores the answers of the stream fetches [`Self::fetch_streams`]
+    /// stopped waiting for, each as it arrives, as if it had come in time.
+    /// `fetched_at` is when that lookup stamped them: an answer is dropped
+    /// once a later lookup has fetched its addon again.
+    async fn store_late_streams(
+        media: db::Media,
+        ctx: AppContext,
+        fetched_at: chrono::NaiveDateTime,
+        mut late: LateStreams,
+    ) {
+        use futures::StreamExt;
+        let deadline = tokio::time::Instant::now() + LATE_STREAMS_TIMEOUT;
+        while let Ok(Some((_, addon_id, streams))) =
+            tokio::time::timeout_at(deadline, late.next()).await
+        {
+            let _guard = STREAM_LOCKS
+                .lock(media.id)
+                .await;
+            if db::Media::stream_addons_refreshed(media.id).get(&addon_id)
+                != Some(&fetched_at)
+            {
+                continue;
+            }
+            let now = chrono::Utc::now().naive_utc();
+            let (sources, empty, failed) =
+                Self::stream_rows(&media, vec![(addon_id, streams)], now);
+            if !sources.is_empty()
+                && let Err(error) = db::Media::upsert(&ctx.db, &sources).await
+            {
+                warn!(%addon_id, title = %media.title, %error, "failed to store a late stream addon answer");
+                continue;
+            }
+            let fetched = [addon_id];
+            let failed_ids: Vec<Uuid> = failed
+                .iter()
+                .map(|(id, _)| *id)
+                .collect();
+            db::Media::record_failed_stream_fetches(media.id, &fetched, &failed_ids);
+            db::Media::record_stream_fetches(media.id, &fetched, now);
+            db::Media::record_empty_stream_fetches(media.id, &fetched, &empty);
+            info!(
+                %addon_id,
+                title = %media.title,
+                streams = sources.len(),
+                failed = !failed.is_empty(),
+                "late stream addon answer stored"
+            );
+        }
+    }
+
+    /// The stream rows to store for `media` from `fetched` addon answers,
+    /// with the addons that answered nothing and those that failed.
+    fn stream_rows(
+        media: &db::Media,
+        fetched: Vec<(Uuid, Result<Vec<db::Media>>)>,
+        now: chrono::NaiveDateTime,
+    ) -> (Vec<db::Media>, Vec<Uuid>, Vec<(Uuid, anyhow::Error)>) {
+        let mut sources: Vec<db::Media> = Vec::new();
+        let mut empty: Vec<Uuid> = Vec::new();
+        let mut failed: Vec<(Uuid, anyhow::Error)> = Vec::new();
+        for (addon_id, raw) in fetched {
+            let raw = raw.unwrap_or_else(|e| {
+                failed.push((addon_id, e));
+                Vec::new()
+            });
+            if raw.is_empty() {
+                empty.push(addon_id);
+            }
+            // Dedup by descriptor content within the addon; first occurrence
+            // wins. Duplicates across addons are dropped when serving, by the
+            // user's addon priority.
+            let deduped = Self::deduplicate_streams(raw);
+            sources.extend(
+                deduped
+                    .into_iter()
+                    .enumerate()
+                    .map(|(idx, mut s)| {
+                        // Stable ID derived from the addon and the content, so
+                        // the same stream always maps to the same UUID across
+                        // refreshes (safe upserts) and two addons returning the
+                        // same stream each keep their own row.
+                        let id_key = Self::stream_dedup_key(&s)
+                            .unwrap_or_else(|| format!("source_{idx}"));
+                        s.id = Uuid::new_v5(
+                            &media.id,
+                            format!("{addon_id}/{id_key}").as_bytes(),
+                        );
+                        s.parent_id = Some(media.id);
+                        s.runtime = media.runtime;
+                        s.idx = Some(idx as i64);
+                        s.created_at = now;
+                        s.updated_at = now;
+                        s
+                    }),
+            );
+        }
+        (sources, empty, failed)
     }
 
     async fn fetch_addon_streams(
@@ -4426,8 +4640,6 @@ impl AddonService {
         ctx: &AppContext,
         user_id: Option<Uuid>,
     ) -> Result<()> {
-        static STREAM_LOCKS: KeyedLock<Uuid> = KeyedLock::new();
-
         let scoped = self
             .scoped(&ctx.db, user_id)
             .await;
@@ -4559,7 +4771,7 @@ impl AddonService {
             })
             .collect();
         let probe_t = std::time::Instant::now();
-        let (fetched, probe_versions) = tokio::join!(
+        let ((fetched, late), probe_versions) = tokio::join!(
             Self::fetch_streams(addons, media, ctx),
             tokio::time::timeout(std::time::Duration::from_secs(5), probe_versions_fut,)
         );
@@ -4572,45 +4784,7 @@ impl AddonService {
         };
 
         let now = chrono::Utc::now().naive_utc();
-        let mut sources: Vec<db::Media> = Vec::new();
-        let mut empty: Vec<Uuid> = Vec::new();
-        let mut failed: Vec<(Uuid, anyhow::Error)> = Vec::new();
-        for (addon_id, raw) in fetched {
-            let raw = raw.unwrap_or_else(|e| {
-                failed.push((addon_id, e));
-                Vec::new()
-            });
-            if raw.is_empty() {
-                empty.push(addon_id);
-            }
-            // Dedup by descriptor content within the addon; first occurrence
-            // wins. Duplicates across addons are dropped when serving, by the
-            // user's addon priority.
-            let deduped = Self::deduplicate_streams(raw);
-            sources.extend(
-                deduped
-                    .into_iter()
-                    .enumerate()
-                    .map(|(idx, mut s)| {
-                        // Stable ID derived from the addon and the content, so
-                        // the same stream always maps to the same UUID across
-                        // refreshes (safe upserts) and two addons returning the
-                        // same stream each keep their own row.
-                        let id_key = Self::stream_dedup_key(&s)
-                            .unwrap_or_else(|| format!("source_{idx}"));
-                        s.id = Uuid::new_v5(
-                            &media.id,
-                            format!("{addon_id}/{id_key}").as_bytes(),
-                        );
-                        s.parent_id = Some(media.id);
-                        s.runtime = media.runtime;
-                        s.idx = Some(idx as i64);
-                        s.created_at = now;
-                        s.updated_at = now;
-                        s
-                    }),
-            );
-        }
+        let (mut sources, empty, failed) = Self::stream_rows(media, fetched, now);
         let source_names: Vec<&str> = {
             let mut seen = std::collections::HashSet::new();
             sources
@@ -4664,6 +4838,14 @@ impl AddonService {
         db::Media::record_stream_fetches(media.id, &stale, now);
         db::Media::record_empty_stream_fetches(media.id, &stale, &empty);
         media.sources = None;
+        if !late.is_empty() {
+            tokio::spawn(Self::store_late_streams(
+                media.clone(),
+                ctx.clone(),
+                now,
+                late,
+            ));
+        }
 
         // delete stale items
         sqlx::query(
@@ -7707,6 +7889,8 @@ mod tests {
         calls: std::sync::atomic::AtomicUsize,
         /// [`StreamAddon::max_concurrent_streams`]; 0: none.
         max_streams: std::sync::atomic::AtomicUsize,
+        /// How long it takes to answer, in ms.
+        delay_ms: std::sync::atomic::AtomicU64,
     }
 
     impl FixedStream {
@@ -7740,6 +7924,11 @@ mod tests {
             use std::sync::atomic::Ordering::SeqCst;
             self.calls
                 .fetch_add(1, SeqCst);
+            tokio::time::sleep(std::time::Duration::from_millis(
+                self.delay_ms
+                    .load(SeqCst),
+            ))
+            .await;
             match self
                 .mode
                 .load(SeqCst)
@@ -7814,6 +8003,7 @@ mod tests {
                 mode: Default::default(),
                 calls: Default::default(),
                 max_streams: Default::default(),
+                delay_ms: Default::default(),
             });
             runtimes.push(AddonRuntime {
                 row,
@@ -7873,6 +8063,98 @@ mod tests {
             urls_for(ctx, movie, user).await,
             ["http://iptv/movie/7.mkv", "http://iptv/movie/7.mkv.copy"]
         );
+    }
+
+    /// A slow addon holds up the stream lookup only while nothing ranked above
+    /// it has answered: once one has, it gets `STREAM_ADDON_GRACE`, and its
+    /// answer is stored when it comes. An addon ranked above every answer is
+    /// always waited for.
+    #[tokio::test]
+    async fn a_slow_addon_only_holds_up_streams_ranked_below_it() {
+        let (_server, guard) = crate::integration_test::new_test_server()
+            .await
+            .unwrap();
+        let ctx = &guard.0;
+        without_remuxdb(ctx).await;
+        let (ids, stubs, movie) =
+            stream_fixture(ctx, &["http://fast/coco.mkv", "http://slow/coco.mkv"])
+                .await;
+
+        delay(&stubs[1], 4_000);
+        let below = user_with_addons(ctx, "below", &ids).await;
+        let started = std::time::Instant::now();
+        assert_eq!(urls_for(ctx, movie, below).await, ["http://fast/coco.mkv"]);
+        assert!(started.elapsed() < std::time::Duration::from_secs(3));
+        // The slow answer is stored when it comes, without asking again.
+        let both = ["http://fast/coco.mkv", "http://slow/coco.mkv"];
+        let mut urls = Vec::new();
+        for _ in 0..40 {
+            urls = urls_for(ctx, movie, below).await;
+            if urls == both {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        }
+        assert_eq!(urls, both);
+        assert_eq!(stubs[1].calls(), 1);
+
+        delay(&stubs[1], 1_000);
+        for id in &ids {
+            expire_addon(movie, *id);
+        }
+        let above = user_with_addons(ctx, "above", &[ids[1], ids[0]]).await;
+        assert_eq!(
+            urls_for(ctx, movie, above).await,
+            ["http://slow/coco.mkv", "http://fast/coco.mkv"]
+        );
+    }
+
+    /// The grace runs from the best-ranked answer: an addon ranked between a
+    /// late answer and an early one from further down still gets all of it.
+    #[tokio::test]
+    async fn the_grace_restarts_when_a_better_ranked_addon_answers() {
+        let (_server, guard) = crate::integration_test::new_test_server()
+            .await
+            .unwrap();
+        let ctx = &guard.0;
+        without_remuxdb(ctx).await;
+        let (ids, stubs, movie) = stream_fixture(
+            ctx,
+            &[
+                "http://first/coco.mkv",
+                "http://second/coco.mkv",
+                "http://third/coco.mkv",
+            ],
+        )
+        .await;
+        // The third answers at once, the first at 1 s, the second at 2.5 s:
+        // within 2 s of the first's answer, but not of the third's.
+        delay(&stubs[0], 1_000);
+        delay(&stubs[1], 2_500);
+        let user = user_with_addons(ctx, "ranked", &ids).await;
+        assert_eq!(
+            urls_for(ctx, movie, user).await,
+            [
+                "http://first/coco.mkv",
+                "http://second/coco.mkv",
+                "http://third/coco.mkv"
+            ]
+        );
+    }
+
+    fn delay(stub: &FixedStream, ms: u64) {
+        stub.delay_ms
+            .store(ms, std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Turns off RemuxDB, which a stream refresh otherwise asks over the
+    /// network for up to 5 s next to the addons.
+    async fn without_remuxdb(ctx: &AppContext) {
+        let mut config = db::Settings::get_config_or_default(&ctx.db).await;
+        config.remuxdb_enabled = Some(false);
+        db::Settings::set_config(&ctx.db, &config)
+            .await
+            .unwrap();
     }
 
     /// A user whose `addon_users` override is `addons`, in that priority.

@@ -141,6 +141,9 @@ pub async fn items_playbackinfo(
     q.device_profile = query
         .device_profile
         .or(q.device_profile);
+    q.remux_no_fallback = query
+        .remux_no_fallback
+        .or(q.remux_no_fallback);
     items_playbackinfo_inner(state, session, id, q).await
 }
 
@@ -431,6 +434,12 @@ async fn items_playbackinfo_inner(
     id: Uuid,
     mut q: api::PlaybackInfoQuery,
 ) -> Result<impl IntoResponse> {
+    // A search or catalog title may come back as the row it was saved as.
+    let picked = q
+        .media_source_id
+        .filter(|source| {
+            *source != id && *source != StreamService::persisted_id(&state.ctx, id)
+        });
     let (id, media_source_id) = StreamService::version_target(
         &state.ctx,
         Some(UserId(
@@ -443,6 +452,15 @@ async fn items_playbackinfo_inner(
     )
     .await;
     q.media_source_id = media_source_id;
+    // Only a release the client named itself is held to `RemuxNoFallback`,
+    // not one filled in below from what the device is playing.
+    let no_fallback = q.remux_no_fallback == Some(true) && picked.is_some();
+    // A pick that names nothing of this title any more (purged, or another
+    // title's) is lost too, not a request for the recommended release.
+    if no_fallback && media_source_id.is_none() {
+        return Err(anyhow!("the picked release is no longer listed")
+            .context_not_found("the picked release is no longer listed"));
+    }
     if let Some(running) = StreamService::running_release(
         &state.ctx,
         &session
@@ -655,6 +673,7 @@ async fn items_playbackinfo_inner(
     )
     .await;
     let mut service = selection.service(&state.ctx, id, media_source_id);
+    service.no_fallback = no_fallback;
 
     // Rank sources by how well they match the device's capabilities (transcode
     // cost, observed or explicitly supported 4K, HDR tier, bit depth, audio
@@ -716,11 +735,18 @@ async fn items_playbackinfo_inner(
         .then(|| media.clone());
     // Addon subtitles are fetched per source inside `probe_candidates`,
     // alongside that source's probe, so only the item itself is loaded here.
+    // Set only once `load` has listed the streams without the pick, so a
+    // failure to load them isn't reported as a vanished release.
+    let mut lost_pick = false;
     let (probed, subtitle_media) = tokio::join!(
         async {
             service
                 .load(media, ranking, ranking_prefs)
                 .await?;
+            if service.lost_pick() {
+                lost_pick = true;
+                anyhow::bail!("the picked release is no longer listed");
+            }
             service
                 .probe_candidates(ranking, ranking_prefs)
                 .await
@@ -742,7 +768,15 @@ async fn items_playbackinfo_inner(
             }
         }
     );
-    let probed = probed?;
+    let probed = match probed {
+        // Not some other release in its place, which the user didn't pick.
+        Err(error) if lost_pick => {
+            return Err(
+                error.context_not_found("the picked release is no longer listed")
+            );
+        }
+        probed => probed?,
+    };
     // The player opens the file next. Keep its swarm connected and its first
     // pieces, cue index and resume point coming while it does.
     if let Some(first) = probed

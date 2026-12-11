@@ -172,6 +172,9 @@ pub(crate) struct StreamService {
     /// Keep a group's streams listed below the groups
     /// (`stream_groups_list_grouped`); read in `load`.
     list_grouped: bool,
+    /// A stream the user picked plays itself or fails: no other release is
+    /// probed alongside or after it (`RemuxNoFallback`).
+    pub no_fallback: bool,
     // Populated by resolve()
     group: Option<(Uuid, String, Vec<db::Media>)>,
     stream: Option<db::Media>,
@@ -397,6 +400,7 @@ impl StreamService {
             user_id: cfg.user_id,
             sort_groups: false,
             list_grouped: false,
+            no_fallback: false,
             group: None,
             stream: None,
             streams: vec![],
@@ -653,7 +657,7 @@ impl StreamService {
 
     /// The row a search or catalog id was persisted as, else `id` itself (see
     /// `MediaResolveService::resolve_item`).
-    fn persisted_id(ctx: &AppContext, id: Uuid) -> Uuid {
+    pub(crate) fn persisted_id(ctx: &AppContext, id: Uuid) -> Uuid {
         ctx.store
             .get::<Uuid>(id.to_string())
             .map_or(id, |real| *real)
@@ -910,6 +914,25 @@ impl StreamService {
         Ok(())
     }
 
+    /// A pick held to `no_fallback` that the loaded streams no longer list
+    /// (its add-on dropped it, or the user's filter hides it): playing the
+    /// top-ranked release instead would ignore the pick.
+    pub fn lost_pick(&self) -> bool {
+        self.no_fallback
+            && self
+                .group
+                .is_none()
+            && self
+                .requested_id
+                .is_some_and(|picked| {
+                    picked != self.item_id
+                        && !self
+                            .streams
+                            .iter()
+                            .any(|s| s.id == picked)
+                })
+    }
+
     /// The concrete resolved stream. Panics if called before `resolve()`.
     pub fn candidate(&self) -> &db::Media {
         self.stream
@@ -977,6 +1000,17 @@ impl StreamService {
                     .get(&gid)
             }) {
             Some(pool) => (pool.as_slice(), false),
+            // A picked release that is slow to start would otherwise lose
+            // the hedge to the recommended one, still warm from the last
+            // play, and every pick would play that.
+            None if self.no_fallback
+                && specific_requested
+                && self
+                    .group
+                    .is_none() =>
+            {
+                (&[], restrict_resolution)
+            }
             None => (probe_pool, restrict_resolution),
         }
     }
@@ -3538,6 +3572,52 @@ mod tests {
             "a specific request keeps the selection's pool"
         );
         assert!(restrict);
+    }
+
+    /// John picked three Silicon Valley releases on JellyTV and got the
+    /// recommended one each time: it was warm and won the hedge while his
+    /// pick still started. With `RemuxNoFallback` a pick is probed alone.
+    #[tokio::test]
+    async fn a_pick_without_fallback_probes_nothing_else() {
+        use crate::integration_test::{authenticated_server, insert_test_source};
+        let (_server, guard, _token) = authenticated_server().await;
+        let ctx = &guard.0;
+        let picked = insert_test_source(ctx).await;
+        let recommended = insert_test_source(ctx).await;
+        let mut service = StreamService::new(StreamServiceConfig {
+            ctx: ctx.clone(),
+            item_id: uuid::Uuid::new_v4(),
+            requested_id: Some(picked.id),
+            show_ungrouped: true,
+            stream_filter: None,
+            user_id: None,
+        });
+        service.streams = vec![recommended, picked.clone()];
+        let sel = service.select_streams();
+        assert!(sel.specific_requested);
+        let (pool, _) = service.fallback_for(
+            &picked,
+            &sel.probe_pool,
+            sel.restrict_resolution,
+            sel.specific_requested,
+        );
+        assert_eq!(pool.len(), 2, "without the flag a pick still falls back");
+
+        service.no_fallback = true;
+        let (pool, _) = service.fallback_for(
+            &picked,
+            &sel.probe_pool,
+            sel.restrict_resolution,
+            sel.specific_requested,
+        );
+        assert!(pool.is_empty());
+        assert!(!service.lost_pick());
+
+        // The add-on no longer lists the pick: an error, not the top release.
+        service
+            .streams
+            .retain(|s| s.id != picked.id);
+        assert!(service.lost_pick());
     }
 
     /// With `stream_groups_list_grouped` a group's representative is also

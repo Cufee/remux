@@ -2567,6 +2567,9 @@ pub struct PlaybackInfoQuery {
     pub allow_audio_stream_copy: Option<bool>,
     pub always_burn_in_subtitle_when_transcoding: Option<bool>,
     pub device_profile: Option<DeviceProfile>,
+    /// Remux extension: the user picked `media_source_id` and gets that
+    /// release or an error, never another one standing in for it.
+    pub remux_no_fallback: Option<bool>,
 }
 
 #[query]

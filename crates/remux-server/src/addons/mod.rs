@@ -4398,6 +4398,10 @@ impl AddonService {
                             service_match || addon_match
                         });
                     }
+                    let episodes = requested_episodes(media);
+                    if !episodes.is_empty() {
+                        streams.retain(|s| !s.names_other_episode(&episodes));
+                    }
                     debug!(addon = %name, count = streams.len(), ?elapsed, "addon: streams found");
                     let addon_id = r
                         .row
@@ -4623,6 +4627,37 @@ fn match_probe_version_by_size_or_name<'a>(
                         .unwrap_or(false)
                 })
         })
+}
+
+/// The (season, episode) numbers an episode's streams may name: its own, and
+/// the ones its Stremio id asks add-ons for when that numbering differs
+/// (IMDb's S06E26 is TMDB's S06E24). Empty for anything but an episode.
+fn requested_episodes(media: &db::Media) -> Vec<(i64, i64)> {
+    if media.kind != db::MediaKind::Episode {
+        return Vec::new();
+    }
+    let (Some(season), Some(episode)) = (media.parent_idx, media.idx) else {
+        return Vec::new();
+    };
+    let mut episodes = vec![(season, episode)];
+    let stremio = media
+        .external_ids
+        .custom_stremio_id
+        .as_deref()
+        .and_then(|id| {
+            let mut parts = id.rsplit(':');
+            let episode = parts
+                .next()?
+                .parse()
+                .ok()?;
+            let season = parts
+                .next()?
+                .parse()
+                .ok()?;
+            Some((season, episode))
+        });
+    episodes.extend(stremio);
+    episodes
 }
 
 impl AddonService {

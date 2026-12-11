@@ -689,6 +689,112 @@ impl StreamInfo {
             || matches!(self.torrent_identity(), Some((_, None)))
     }
 
+    /// The release's file name: the add-on's filename, else the first line of
+    /// its description, where HdHub lists the file after its host and size
+    /// tags.
+    pub fn release_name(&self) -> Option<&str> {
+        self.filename
+            .as_deref()
+            .or_else(|| {
+                self.description
+                    .as_deref()
+                    .and_then(|d| {
+                        d.lines()
+                            .next()
+                    })
+            })
+    }
+
+    /// Whether the release name names one episode that is none of
+    /// `episodes` (season, episode): HdHub answers an episode with the whole
+    /// season's files, and Torrentio files a special (S00E04) under S01E04.
+    /// Only an explicit `S01E04` or `1x04` marker counts, and only when it is
+    /// the name's single one with no second episode after it: a pack, a
+    /// multi-episode file, an absolute anime number or a date stays.
+    pub fn names_other_episode(&self, episodes: &[(i64, i64)]) -> bool {
+        // Without `\b`: `_` is a word character, and `S01E03_S01E04` names two.
+        static MARKER: std::sync::LazyLock<regex::Regex> =
+            std::sync::LazyLock::new(|| {
+                regex::Regex::new(r"(?i)S(\d+)[ ._]?E(\d+)|(\d+)x(\d+)")
+                    .expect("valid regex")
+            });
+        let Some(name) = self.release_name() else {
+            return false;
+        };
+        let mut named = None;
+        for marker in MARKER.captures_iter(name) {
+            let whole = marker
+                .get(0)
+                .expect("match");
+            let glued_before = name[..whole.start()]
+                .chars()
+                .next_back()
+                .is_some_and(|c| c.is_ascii_alphanumeric());
+            let glued_after = name[whole.end()..]
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_alphanumeric());
+            let (season, episode, explicit) = match (marker.get(1), marker.get(2)) {
+                (Some(season), Some(episode)) => (season, episode, true),
+                _ => (
+                    marker
+                        .get(3)
+                        .expect("group"),
+                    marker
+                        .get(4)
+                        .expect("group"),
+                    false,
+                ),
+            };
+            let plausible = season.len() <= 2
+                && if explicit {
+                    episode.len() <= 3
+                } else {
+                    (2..=3).contains(&episode.len()) && !glued_after
+                };
+            if glued_before {
+                // `S01E03S01E04` is two episodes; `x264` is no marker at all.
+                if explicit {
+                    return false;
+                }
+                continue;
+            }
+            if !plausible {
+                // `S01E1000` is no episode this can judge; `1920x1080` is a size.
+                if explicit {
+                    return false;
+                }
+                continue;
+            }
+            if named.is_some() {
+                return false;
+            }
+            let rest = name[whole.end()..].trim_start_matches([' ', '.', '_']);
+            let mut after = rest.chars();
+            let another_episode = match after.next() {
+                Some('-' | '–' | '—' | '+' | '&' | '~' | ',') => true,
+                Some('E' | 'e' | 'X' | 'x') => after
+                    .next()
+                    .is_some_and(|c| c.is_ascii_digit()),
+                _ => false,
+            };
+            if another_episode {
+                return false;
+            }
+            named = season
+                .as_str()
+                .parse::<i64>()
+                .ok()
+                .zip(
+                    episode
+                        .as_str()
+                        .parse::<i64>()
+                        .ok(),
+                );
+        }
+        named.is_some_and(|named| !episodes.contains(&named))
+    }
+
     /// The filename's resolution, else the one the add-on's label names on a
     /// line of its own (Torrentio's `Torrentio\n1080p`). Many filenames carry
     /// none: a 1080p release named `Show S01E03 Title.mp4` read as unknown,
@@ -1382,6 +1488,52 @@ mod tests {
                 .as_deref(),
             Some("2160p")
         );
+    }
+
+    /// HdHub answered The Pitt S01E01 with S01E10–E15 too, and Torrentio
+    /// filed Silicon Valley's special S00E04 under S01E04: those must go,
+    /// while packs, multi-episode files, other numberings and bare titles
+    /// stay.
+    #[test]
+    fn names_other_episode_for_s01e04() {
+        let named = |filename: Option<&str>, description: Option<&str>| StreamInfo {
+            filename: filename.map(str::to_string),
+            description: description.map(str::to_string),
+            ..Default::default()
+        };
+        // S01E04 locally, which add-ons are asked for as IMDb's S01E05.
+        let episodes = [(1, 4), (1, 5)];
+        let other =
+            |filename: &str| named(Some(filename), None).names_other_episode(&episodes);
+        assert!(
+            named(
+                None,
+                Some(
+                    "[PixelDrain] [💾 1.14 GB] The.Pitt.S01E15.1080p.WEB-DL.Hindi.2.0-English.5.1.ESub.x264-HDHub4u.Tv.mkv\nHindi"
+                )
+            )
+            .names_other_episode(&episodes)
+        );
+        assert!(other("Silicon.Valley.S00E04.720p.WEB.x265-MiNX.mkv"));
+        assert!(other("Show.S02E04.1080p.WEB-DL.mkv"));
+        assert!(other("The.Pitt.1x09.Nona.Ora.ITA.ENG.1080p.x265-Pir8.mkv"));
+        assert!(!other("Show.S01E04.1080p.WEB-DL.mkv"));
+        assert!(!other("Show.S01E05.1080p.WEB-DL.mkv"));
+        assert!(!other("Show.1x04.1080p.mkv"));
+        assert!(!other("Show S01E03-E05 1080p WEB-DL.mkv"));
+        assert!(!other("Show.S01E03E04.1080p.mkv"));
+        assert!(!other("Show.S01.1080p.BluRay.x264-GRP"));
+        assert!(!other("Show 4x3 Remastered 480p"));
+        assert!(!other("Show S01 - 2026 (1080p)"));
+        assert!(!other("[Group] Show - 037 (1080p).mkv"));
+        assert!(!other("Show.S01E10.S02E02.1080p.mkv"));
+        assert!(!other("Show.S01E03_S01E04.1080p.mkv"));
+        assert!(!other("Show.S01E03S01E04.1080p.mkv"));
+        assert!(!other("Show.S01E03–E04.1080p.mkv"));
+        assert!(!other("Show.1x03.x04.1080p.mkv"));
+        assert!(!other("Show.S01E1000.1080p.mkv"));
+        assert!(other("Show.S01E15.1920x1080.mkv"));
+        assert!(!other("Show Episode Title.mp4"));
     }
 
     #[test]

@@ -1660,6 +1660,15 @@ fn has_playable_stream(probed: &api::MediaSourceInfo) -> bool {
             .is_some()
 }
 
+/// How long a P2P probe runs alone before the next candidate starts next to
+/// it (see `probe_with_fallback`). A healthy swarm answers a probe in about
+/// 2-8 s; a slow one takes 25 s or more, or never answers.
+const P2P_PROBE_HEDGE: std::time::Duration = if cfg!(test) {
+    std::time::Duration::from_millis(500)
+} else {
+    std::time::Duration::from_secs(4)
+};
+
 async fn probe_with_fallback<F>(
     primary: db::Media,
     primary_url: Option<String>,
@@ -1691,55 +1700,99 @@ where
         port,
     );
 
-    let all_to_try: Vec<_> = std::iter::once((primary.clone(), primary_url))
+    let mut queue = std::iter::once((primary.clone(), primary_url))
         .chain(
             candidates
                 .into_iter()
                 .map(|(m, u)| (m, Some(u))),
         )
-        .collect();
+        .filter_map(|(stream, url)| match url {
+            Some(url) => Some((stream, url)),
+            None => {
+                warn!(id = %stream.id, "skipping stream with no URL");
+                None
+            }
+        })
+        .peekable();
+    // A torrent's probe is slow when its swarm is, and waiting out the whole
+    // timeout before the next release starts costs that timeout on every
+    // slow swarm. P2P candidates therefore start one after another
+    // `P2P_PROBE_HEDGE` apart while none has answered, and the first to
+    // probe well wins. Other sources keep the one-at-a-time cascade: a debrid
+    // or IPTV account may limit concurrent connections.
+    let hedge = primary
+        .stream_info
+        .as_ref()
+        .is_some_and(|si| si.is_p2p())
+        .then_some(P2P_PROBE_HEDGE);
     let total_available = probe_pool.len();
     let mut attempts = 0usize;
     // Why the requested stream itself failed, kept as the cause of the
     // final error (see `is_rejected_master_playlist`).
     let mut primary_error: Option<anyhow::Error> = None;
+    let mut running = futures::stream::FuturesUnordered::new();
+    let mut last_start = tokio::time::Instant::now();
 
-    for (stream, url_opt) in all_to_try {
-        let is_retry = stream.id != primary.id;
-        let url = match url_opt {
-            Some(u) => u,
-            None => {
-                warn!(id = %stream.id, "skipping stream with no URL");
-                continue;
+    loop {
+        let start_next = running.is_empty()
+            || (hedge.is_some_and(|hedge| last_start.elapsed() >= hedge)
+                && queue
+                    .peek()
+                    .is_some());
+        if start_next {
+            let Some((stream, url)) = queue.next() else {
+                break;
+            };
+            attempts += 1;
+            if stream.id != primary.id {
+                info!(
+                    failed_id = %primary.id,
+                    next_id = %stream.id,
+                    next_url = %redact_url(&url),
+                    hedged = !running.is_empty(),
+                    "probe failed, trying next matching stream"
+                );
             }
-        };
-        attempts += 1;
-        if is_retry {
-            info!(
-                failed_id = %primary.id,
-                next_id = %stream.id,
-                next_url = %redact_url(&url),
-                "probe failed, trying next matching stream"
-            );
-        }
-        let url2 = url.clone();
-        // Headers belong to the stream being probed, not to the one that
-        // started the cascade: a fallback candidate may need different ones.
-        let headers = stream
-            .stream_info
-            .as_ref()
-            .and_then(|si| {
-                si.descriptor
-                    .request_headers_string()
+            // Headers belong to the stream being probed, not to the one that
+            // started the cascade: a fallback candidate may need different ones.
+            let headers = stream
+                .stream_info
+                .as_ref()
+                .and_then(|si| {
+                    si.descriptor
+                        .request_headers_string()
+                });
+            let f = probe_fn.clone();
+            let url2 = url.clone();
+            running.push(async move {
+                let result = tokio::time::timeout(
+                    std::time::Duration::from_secs(timeout_secs),
+                    tokio::task::spawn_blocking(move || f(url2, headers)),
+                )
+                .await;
+                (stream, url, result)
             });
-        let stream2 = stream.clone();
-        let db2 = db.clone();
-        let f = probe_fn.clone();
-        let probe_result = tokio::time::timeout(
-            std::time::Duration::from_secs(timeout_secs),
-            tokio::task::spawn_blocking(move || f(url2, headers)),
-        )
-        .await;
+            last_start = tokio::time::Instant::now();
+            continue;
+        }
+
+        let finished = match hedge.filter(|_| {
+            queue
+                .peek()
+                .is_some()
+        }) {
+            Some(hedge) => {
+                tokio::select! {
+                    finished = futures::StreamExt::next(&mut running) => finished,
+                    _ = tokio::time::sleep_until(last_start + hedge) => continue,
+                }
+            }
+            None => futures::StreamExt::next(&mut running).await,
+        };
+        let Some((stream, url, probe_result)) = finished else {
+            continue;
+        };
+        let is_retry = stream.id != primary.id;
 
         match probe_result {
             Ok(Ok(Ok((mut probed, segments)))) => {
@@ -1786,7 +1839,7 @@ where
                     // that as success hands playback an empty source and skips
                     // the fallback that could actually play.
                     warn!(
-                        id = %stream2.id,
+                        id = %stream.id,
                         "probe returned no audio or video stream, trying the next source"
                     );
                     if !is_retry {
@@ -1799,9 +1852,9 @@ where
                     probed.segments = Some(segments);
                 }
                 if let Err(e) =
-                    db::Media::save_probe_data(&db2, &stream2.id, &probed).await
+                    db::Media::save_probe_data(db, &stream.id, &probed).await
                 {
-                    warn!(id = %stream2.id, error = %e, "failed to save probe data");
+                    warn!(id = %stream.id, error = %e, "failed to save probe data");
                 }
                 if is_retry {
                     info!(
@@ -1810,6 +1863,8 @@ where
                         "probe succeeded on fallback stream"
                     );
                 }
+                // Probes still running are dropped here; their ffprobe stops
+                // at its own deadline.
                 return Ok((probed, stream));
             }
             Ok(Ok(Err(e))) => {
@@ -2663,6 +2718,60 @@ mod probe_tests {
                 .is_some()
         );
         assert_eq!(effective.id, primary_id);
+    }
+
+    /// A torrent whose swarm is slow must not hold up the next release for the
+    /// whole probe timeout: the next candidate starts alongside it after
+    /// `P2P_PROBE_HEDGE`, the first one to probe well plays, and the ones after
+    /// it never start.
+    #[tokio::test]
+    async fn a_slow_p2p_probe_does_not_wait_out_its_timeout() {
+        let db = test_db().await;
+        let slow = p2p_media();
+        let fast = p2p_media();
+        let fast_id = fast.id;
+        let slow_url = "http://127.0.0.1:3000/stream/slow".to_string();
+        let all = vec![slow.clone(), fast, p2p_media()];
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let calls2 = calls.clone();
+        let started = std::time::Instant::now();
+
+        let result = probe_with_fallback(
+            slow,
+            Some(slow_url.clone()),
+            10,
+            true,
+            3,
+            &all,
+            false,
+            3000,
+            &db,
+            move |url, _headers| {
+                calls2
+                    .lock()
+                    .unwrap()
+                    .push(started.elapsed());
+                if url == slow_url {
+                    std::thread::sleep(std::time::Duration::from_secs(3));
+                }
+                video_probe()
+            },
+        )
+        .await;
+
+        let (_, effective) = result.unwrap();
+        assert_eq!(effective.id, fast_id);
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "took {:?}",
+            started.elapsed()
+        );
+        let calls = calls
+            .lock()
+            .unwrap()
+            .clone();
+        assert_eq!(calls.len(), 2, "probes started at {calls:?}");
+        assert!(calls[1] >= P2P_PROBE_HEDGE, "probes started at {calls:?}");
     }
 
     /// An empty probe is not a success: a source whose segments are gone would

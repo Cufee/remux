@@ -392,6 +392,26 @@ impl StreamDescriptor {
 
     /// Instantiate the runtime service for self-contained variants.
     /// Do **not** call this for `Opendal` — those must go through the addon.
+    /// A torrent's info hash and the magnet its stream resolves.
+    pub(crate) fn torrent_magnet(&self) -> Option<(&str, String)> {
+        let Self::Torrent {
+            info_hash,
+            file_hint,
+            file_idx,
+            trackers,
+        } = self
+        else {
+            return None;
+        };
+        let source = TorrentSource {
+            info_hash: info_hash.clone(),
+            file_hint: file_hint.clone(),
+            file_idx: *file_idx,
+            trackers: trackers.clone(),
+        };
+        Some((info_hash, source.to_magnet()))
+    }
+
     pub fn into_source(self) -> Box<dyn StreamSource> {
         match self {
             Self::Http {

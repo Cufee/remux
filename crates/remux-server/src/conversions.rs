@@ -365,7 +365,7 @@ pub(crate) async fn apply_filename_probe_fallback(
             continue;
         }
         let persisted = filename_guess_persist_payload(info);
-        if let Err(e) = db::Media::save_probe_data(db, &source.id, &persisted).await {
+        if let Err(e) = db::Media::save_probe_guess(db, &source.id, &persisted).await {
             warn!(id = %source.id, error = %e, "failed to persist filename-guessed probe data");
         }
     }

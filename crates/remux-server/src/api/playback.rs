@@ -726,6 +726,34 @@ async fn items_playbackinfo_inner(
         }
     );
     let probed = probed?;
+    // The player opens the file next. Keep its swarm connected and its first
+    // pieces, cue index and resume point coming while it does.
+    if let Some(first) = probed
+        .results
+        .first()
+    {
+        let runtime_ticks = first
+            .source
+            .run_time_ticks
+            .filter(|ticks| *ticks > 0)
+            .or_else(|| {
+                subtitle_media
+                    .as_ref()
+                    .and_then(|item| item.runtime)
+                    .and_then(|seconds| seconds.to_ticks(TickUnit::Seconds))
+            });
+        let resume = q
+            .start_time_ticks
+            .zip(runtime_ticks)
+            .filter(|(start, runtime)| *start > 0 && *runtime > 0)
+            .map(|(start, runtime)| start as f64 / runtime as f64);
+        StreamService::warm(
+            &state.ctx,
+            &first.effective_stream,
+            resume,
+            PLAYBACK_WARM_HOLD,
+        );
+    }
     // The files next to the video, numbered as a block right after each
     // source's own streams, the same way the item lists them.
     let local_subtitles = match subtitle_media.clone() {
@@ -1439,6 +1467,138 @@ fn no_source_response(download: bool) -> axum::response::Response {
 /// same file without selecting again. Releases the debrid service doesn't
 /// hold yet are left out: opening one adds it to the account and serves a
 /// placeholder clip, which the download would save as the file.
+/// How long PlaybackInfo keeps the torrent it answered with warm: enough for
+/// the player to open the file, after which its own reads keep it going.
+const PLAYBACK_WARM_HOLD: std::time::Duration = std::time::Duration::from_secs(2 * 60);
+
+/// How long an item page keeps the torrent Play would start warm.
+const PREWARM_HOLD: std::time::Duration = std::time::Duration::from_secs(5 * 60);
+
+/// Prefetches running at once; item pages opened past this are not
+/// prefetched, so browsing cannot start a probe per title.
+static PREWARMS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+
+/// Do in the background what Play on `id` would do first: list its streams,
+/// probe the one PlaybackInfo would pick for this device (falling back as it
+/// would), and warm that torrent. Called when a client opens the item's page,
+/// usually seconds before Play. The probe is saved, so PlaybackInfo answers
+/// from it, or waits for it if it is still running, and the player finds
+/// the torrent connected with its first pieces on disk.
+///
+/// Once per user and item every `PREWARM_HOLD`. Returns whether it started.
+pub(crate) fn prewarm(
+    ctx: &crate::AppContext,
+    user: &db::User,
+    device: &auth::Device,
+    id: Uuid,
+) -> bool {
+    let key = format!("prewarm:{}:{id}", user.id);
+    if ctx
+        .store
+        .get::<()>(&key)
+        .is_some()
+    {
+        return false;
+    }
+    let Ok(permit) = PREWARMS.try_acquire() else {
+        debug!(%id, "skipping prefetch, others are running");
+        return false;
+    };
+    ctx.store
+        .save(key, (), PREWARM_HOLD);
+    let ctx = ctx.clone();
+    let user = user.clone();
+    let device = device.clone();
+    tokio::spawn(async move {
+        let _permit = permit;
+        let started = std::time::Instant::now();
+        match prewarm_source(&ctx, &user, &device, id).await {
+            Ok(source) => {
+                info!(%id, source = %source.id, elapsed = ?started.elapsed(), "prefetched what Play starts");
+                StreamService::warm(&ctx, &source, None, PREWARM_HOLD);
+            }
+            Err(error) => debug!(%id, "prefetch failed: {error:#}"),
+        }
+    });
+    true
+}
+
+async fn prewarm_source(
+    ctx: &crate::AppContext,
+    user: &db::User,
+    device: &auth::Device,
+    id: Uuid,
+) -> anyhow::Result<db::Media> {
+    let media = MediaResolveService::resolve_item(id, ctx)
+        .await?
+        .ok_or_else(|| anyhow!("not found: {id}"))?;
+    // What PlaybackInfo would refuse is not probed.
+    if user
+        .policy
+        .as_ref()
+        .is_some_and(|p| !p.enable_media_playback)
+        || media
+            .is_hidden_by_policy(&ctx.db, user)
+            .await?
+    {
+        anyhow::bail!("not playable by this user: {id}");
+    }
+    let probe_cfg = db::Settings::get_config_or_default(&ctx.db).await;
+    let encoding_cfg = db::Settings::get_encoding_config(&ctx.db)
+        .await
+        .unwrap_or_default();
+    let item_language = media
+        .inherited_original_language(&ctx.db)
+        .await
+        .ok()
+        .flatten();
+    let selection = SourceSelection::load(
+        ctx,
+        user,
+        id,
+        item_language,
+        &probe_cfg,
+        encoding_cfg
+            .subtitle_mode
+            .unwrap_or_default(),
+        PlaybackPermissions::for_user(&encoding_cfg, Some(user)),
+    )
+    .await;
+    // The profile this device last sent, as PlaybackInfo ranks by when a
+    // request sends none, so the probe is of the source Play will get.
+    let profile = crate::jellyfin_client::merge_device_profile_subtitles(
+        device,
+        device.parsed_device_profile(),
+    );
+    let max_bitrate = profile
+        .as_ref()
+        .and_then(|p| {
+            [
+                p.max_streaming_bitrate,
+                p.max_static_bitrate
+                    .filter(|b| *b > 0),
+            ]
+            .into_iter()
+            .flatten()
+            .min()
+        });
+    let mut service = selection.service(ctx, id, None);
+    let ranking = selection.ranking(
+        profile.as_ref(),
+        device.is_4k_capable == Some(true),
+        None,
+        max_bitrate,
+    );
+    let prefs = selection.prefs(None, None);
+    service
+        .load(media, ranking, prefs)
+        .await?;
+    service
+        .probe_first(ranking, prefs)
+        .await?
+        .ok_or_else(|| anyhow!("no source to prefetch: {id}"))
+}
+
 async fn download_source(
     ctx: &crate::AppContext,
     id: Uuid,

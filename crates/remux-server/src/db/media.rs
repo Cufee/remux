@@ -3191,6 +3191,25 @@ impl Media {
         Ok(())
     }
 
+    /// Save a guess from the release filename, unless the row has streams
+    /// by now: a probe saved since the caller loaded the row (a fallback in
+    /// the same request, or an item page's prefetch) outranks any guess.
+    pub async fn save_probe_guess(
+        db: &sqlx::SqlitePool,
+        id: &Uuid,
+        guess: &crate::api::MediaSourceInfo,
+    ) -> Result<()> {
+        sqlx::query(
+            "UPDATE media SET probe_data = ?1 WHERE id = ?2 AND (probe_data IS NULL \
+             OR COALESCE(json_array_length(probe_data, '$.MediaStreams'), 0) = 0)",
+        )
+        .bind(sqlx::types::Json(guess))
+        .bind(id)
+        .execute(db)
+        .await?;
+        Ok(())
+    }
+
     pub async fn insert(db: &sqlx::SqlitePool, items: &[Self]) -> Result<()> {
         if items.is_empty() {
             return Ok(());

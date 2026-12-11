@@ -2,9 +2,9 @@ use std::{path::PathBuf, sync::Arc, time::Duration};
 
 use anyhow::{Context, Result};
 use librqbit::{
-    AddTorrent, AddTorrentOptions, AddTorrentResponse, DhtSessionConfig,
-    ListenerOptions, Session, SessionOptions, SessionPersistenceConfig,
-    TorrentStatsState,
+    AddTorrent, AddTorrentOptions, AddTorrentResponse, ConnectionOptions,
+    DhtSessionConfig, ListenerOptions, ManagedTorrent, PeerConnectionOptions, Session,
+    SessionOptions, SessionPersistenceConfig, TorrentStatsState,
     api::{Api, TorrentIdOrHash},
     dht::DhtPersistenceConfig,
     http_api::HttpApi,
@@ -32,6 +32,15 @@ pub struct TorrentManager {
     http_port: u16,
     leases: tokio::sync::Mutex<
         std::collections::HashMap<String, std::sync::Weak<TorrentLease>>,
+    >,
+    /// Files kept warm by `warm`, by magnet (which names the file), with
+    /// when each started, whether it warms a resume point, and the task
+    /// holding its streams.
+    warm: std::sync::Mutex<
+        std::collections::HashMap<
+            String,
+            (tokio::time::Instant, bool, tokio::task::JoinHandle<()>),
+        >,
     >,
 }
 
@@ -99,6 +108,7 @@ impl TorrentManager {
             session,
             http_port: bound_port,
             leases: Default::default(),
+            warm: Default::default(),
         };
         // Session persistence brings back the torrents that were still
         // managed at shutdown. Nothing holds a lease on them, so they would
@@ -146,6 +156,21 @@ impl TorrentManager {
                 }),
                 persistence: Some(SessionPersistenceConfig::Json {
                     folder: Some(cache_dir.join("rqbit")),
+                }),
+                // Every open FileStream holds one of these permits until it
+                // closes, and piece writes need one too. librqbit's default of
+                // 8 runs out with a few hedged probes, a player and the warm
+                // streams of `warm`, and then downloads stall.
+                runtime_worker_threads: Some(64),
+                connect: Some(ConnectionOptions {
+                    // A peer that has not answered in 3 s rarely does. The
+                    // default of 10 s holds a connection slot that long for
+                    // each dead address the DHT and trackers hand out.
+                    peer_opts: Some(PeerConnectionOptions {
+                        connect_timeout: Some(Duration::from_secs(3)),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
                 }),
                 ..Default::default()
             };
@@ -274,6 +299,14 @@ impl TorrentManager {
     /// (including the DHT UDP socket). Call this before dropping the manager
     /// to avoid "address already in use" errors on restart.
     pub async fn shutdown(&self) {
+        for (_, (_, _, task)) in self
+            .warm
+            .lock()
+            .unwrap()
+            .drain()
+        {
+            task.abort();
+        }
         self.session
             .stop()
             .await;
@@ -282,6 +315,121 @@ impl TorrentManager {
     /// Resolve a magnet URI (possibly with `&tr=`, `&file_idx=`, `&file=` params
     /// we encode) to a local `http://127.0.0.1:<port>/torrents/<id>/stream/<file_idx>` URL
     pub async fn resolve_url(&self, magnet: &str) -> Result<String> {
+        let (torrent_id, file_idx, _) = self
+            .resolve(magnet)
+            .await?;
+        Ok(format!(
+            "http://127.0.0.1:{}/torrents/{}/stream/{}",
+            self.http_port, torrent_id, file_idx
+        ))
+    }
+
+    /// Start fetching what a player reads first of `magnet`'s file and keep
+    /// the swarm connected for `hold`: the first 32 MiB, the end (where an
+    /// MKV keeps its cue index), and the stretch at `resume` (a fraction of
+    /// the file) when playback resumes there. librqbit fetches the 32 MiB
+    /// after every open stream's position before anything else, and keeps a
+    /// torrent's peers only while one of its streams is open, so a player
+    /// that opens the file after an item page or PlaybackInfo finds those
+    /// pieces on disk instead of waiting for peers and whole pieces.
+    ///
+    /// Warming a file already warm starts it over with this call's `resume`
+    /// and `hold`, except that a warm without `resume` leaves one with it.
+    /// At most `MAX_WARM` files are warm at once; a new one replaces the one
+    /// warmed longest ago. Runs in the background.
+    pub fn warm(
+        self: &Arc<Self>,
+        info_hash: &str,
+        magnet: &str,
+        resume: Option<f64>,
+        hold: Duration,
+    ) {
+        const MAX_WARM: usize = 4;
+        const TAIL: u64 = 4 * 1024 * 1024;
+        /// Resolving the torrent and opening its streams, which wait for
+        /// metadata and for librqbit's worker permits.
+        const OPEN_TIMEOUT: Duration = Duration::from_secs(30);
+        let resume = resume.filter(|fraction| (0.0..1.0).contains(fraction));
+        // The slot is taken before any work starts, so concurrent calls
+        // never hold more than `MAX_WARM` files.
+        let mut warm = self
+            .warm
+            .lock()
+            .unwrap();
+        warm.retain(|_, (_, _, task)| !task.is_finished());
+        if warm
+            .get(magnet)
+            .is_some_and(|(_, resumes, _)| *resumes && resume.is_none())
+        {
+            return;
+        }
+        if let Some((_, _, replaced)) = warm.remove(magnet) {
+            replaced.abort();
+        }
+        while warm.len() >= MAX_WARM {
+            let Some(oldest) = warm
+                .iter()
+                .min_by_key(|(_, (started, _, _))| *started)
+                .map(|(key, _)| key.clone())
+            else {
+                break;
+            };
+            if let Some((_, _, task)) = warm.remove(&oldest) {
+                task.abort();
+            }
+        }
+        let manager = self.clone();
+        let hash = info_hash.to_string();
+        let key = magnet.to_string();
+        let magnet = magnet.to_string();
+        let task = tokio::spawn(async move {
+            let open = async {
+                let lease = manager
+                    .acquire(&hash)
+                    .await;
+                let (_, file_idx, handle) = manager
+                    .resolve(&magnet)
+                    .await?;
+                let len = handle
+                    .with_metadata(|metadata| {
+                        metadata
+                            .file_infos
+                            .get(file_idx)
+                            .map(|file| file.len)
+                    })?
+                    .context("torrent has no such file")?;
+                let offsets = [0, len.saturating_sub(TAIL)]
+                    .into_iter()
+                    .chain(resume.map(|fraction| (len as f64 * fraction) as u64));
+                let mut streams = Vec::new();
+                for offset in offsets {
+                    use tokio::io::AsyncSeekExt;
+                    let mut stream = handle
+                        .clone()
+                        .stream(file_idx)
+                        .await?;
+                    stream
+                        .seek(std::io::SeekFrom::Start(offset))
+                        .await?;
+                    streams.push(stream);
+                }
+                anyhow::Ok((lease, streams))
+            };
+            match tokio::time::timeout(OPEN_TIMEOUT, open).await {
+                Ok(Ok(_held)) => tokio::time::sleep(hold).await,
+                Ok(Err(error)) => warn!(%hash, "failed to warm torrent: {error:#}"),
+                Err(_) => warn!(%hash, "timed out warming torrent"),
+            }
+        });
+        warm.insert(key, (tokio::time::Instant::now(), resume.is_some(), task));
+    }
+
+    /// The torrent of `magnet`, added and started if it is not yet, and the
+    /// index of the file to stream.
+    async fn resolve(
+        &self,
+        magnet: &str,
+    ) -> Result<(usize, usize, Arc<ManagedTorrent>)> {
         let file_idx_override = parse_file_idx_param(magnet);
         let wanted_file = parse_file_param(magnet);
         debug!(
@@ -302,6 +450,7 @@ impl TorrentManager {
                 self.session
                     .get(TorrentIdOrHash::Hash(hash))
             });
+        let added = managed.is_none();
         let (torrent_id, handle) = match managed {
             Some(handle) => (handle.id(), handle),
             None => match self
@@ -339,21 +488,25 @@ impl TorrentManager {
         let file_idx =
             select_file_index(&files, file_idx_override, wanted_file.as_deref())?;
 
-        // Existing persisted torrents may have been created with every file
-        // selected. Clear that natural queue as well; active FileStreams keep
-        // requesting their own pieces independently.
+        // A torrent added by another client of the session may have been
+        // added with every file selected. Clear that natural queue as well;
+        // active FileStreams keep requesting their own pieces independently.
+        // Torrents found managed were added here with none, and clearing
+        // again on each range request rewrites the session's persistence.
         let api = Api::new(
             self.session
                 .clone(),
             None,
             None,
         );
-        api.api_torrent_action_update_only_files(
-            TorrentIdOrHash::Id(torrent_id),
-            &std::collections::HashSet::new(),
-        )
-        .await
-        .context("failed to clear torrent file selection")?;
+        if added {
+            api.api_torrent_action_update_only_files(
+                TorrentIdOrHash::Id(torrent_id),
+                &std::collections::HashSet::new(),
+            )
+            .await
+            .context("failed to clear torrent file selection")?;
+        }
         if !matches!(
             handle
                 .stats()
@@ -387,10 +540,7 @@ impl TorrentManager {
             "selected torrent stream file"
         );
 
-        Ok(format!(
-            "http://127.0.0.1:{}/torrents/{}/stream/{}",
-            self.http_port, torrent_id, file_idx
-        ))
+        Ok((torrent_id, file_idx, handle))
     }
 
     /// Delete managed torrents and their files, skipping any whose ID is in `active`.

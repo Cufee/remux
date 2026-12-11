@@ -2747,6 +2747,14 @@ pub async fn item_for_user(
             .refresh_streams(&mut media, &state.ctx, Some(user.id))
             .await
             .log_err("failed to refresh sources");
+        // A client opens an item's page seconds before Play; start what Play
+        // waits for now. Not when an admin looks at another user's item: the
+        // device that would play it is not this one.
+        if device.user_id == user.id
+            && matches!(media.kind, db::MediaKind::Movie | db::MediaKind::Episode)
+        {
+            crate::api::playback::prewarm(&state.ctx, user, device, media.id);
+        }
     }
 
     let user_stream_filter = user

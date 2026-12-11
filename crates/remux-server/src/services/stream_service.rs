@@ -6,7 +6,8 @@ use crate::{
     device_profile::SourceRankingContext,
     ids::{ItemId, StreamGroupId, UserId},
     playback::probe::{
-        ProbeOutcome, is_rejected_master_playlist, probe_stream, resolve_stream_root,
+        ProbeOutcome, ProbeTimeouts, is_rejected_master_playlist, probe_stream,
+        resolve_stream_root,
     },
 };
 use remux_sdks::{remux::StreamFilter, remuxdb};
@@ -1082,6 +1083,60 @@ impl StreamService {
     /// it: the first candidate in PlaybackInfo order, probed with the same
     /// fallback over the probe pool. `None` without candidates. For a request
     /// that serves bytes instead of listing sources, such as a download.
+    /// Share a fresh probe with RemuxDB, where enabled and the probe is of
+    /// the listed release and plausible for the item.
+    fn submit_to_remuxdb(
+        &self,
+        probe_cfg: &api::ServerConfiguration,
+        item: Option<&db::Media>,
+        source: &api::MediaSourceInfo,
+        effective_stream: &db::Media,
+        outcome: ProbeOutcome,
+    ) {
+        let remuxdb_enabled = probe_cfg
+            .remuxdb_enabled
+            .unwrap_or(true);
+        let is_remuxdb_kind = item.map_or(false, |it| {
+            matches!(it.kind, db::MediaKind::Movie | db::MediaKind::Episode)
+        });
+        let item_runtime = item.and_then(|it| it.runtime);
+        if outcome == ProbeOutcome::Cached {
+            debug!(id = %effective_stream.id, "remuxdb: skipping (cached probe or filename guess)");
+        } else if !remuxdb_enabled {
+            debug!(id = %effective_stream.id, "remuxdb: skipping (disabled)");
+        } else if !is_remuxdb_kind {
+            debug!(id = %effective_stream.id, kind = ?item.map(|it| &it.kind), "remuxdb: skipping (not movie/episode)");
+        } else if source.is_filename_guess() {
+            debug!(id = %effective_stream.id, "remuxdb: skipping (filename guess, not a real probe)");
+        } else if effective_stream
+            .stream_info
+            .as_ref()
+            .is_some_and(|si| si.is_other_file(source.size))
+        {
+            debug!(id = %effective_stream.id, "remuxdb: skipping (probed file is not the listed release)");
+        } else if implausible_runtime(item_runtime, source.run_time_ticks) {
+            debug!(id = %effective_stream.id, runtime_secs = ?item_runtime, probed_ticks = ?source.run_time_ticks, "remuxdb: skipping (probed duration implausible for the item)");
+        } else if let Some(url) = self
+            .ctx
+            .config
+            .remuxdb_url
+            .clone()
+        {
+            match media_info_from_probe(source, effective_stream, item) {
+                Ok(mi) => {
+                    debug!(id = %effective_stream.id, url = %crate::playback::probe::redact_url(&url), "remuxdb: submitting mediainfo");
+                    let token = probe_cfg
+                        .remuxdb_token
+                        .clone();
+                    tokio::spawn(mi.submit(url, token));
+                }
+                Err(reason) => {
+                    warn!(id = %effective_stream.id, reason, "remuxdb: skipping submission");
+                }
+            }
+        }
+    }
+
     pub async fn probe_first(
         &self,
         ranking: Option<SourceRankingContext<'_>>,
@@ -1115,26 +1170,20 @@ impl StreamService {
                 si.descriptor
                     .server_input(first.id, port)
             });
-        let timeout = if first
-            .stream_info
-            .as_ref()
-            .is_some_and(|si| si.is_p2p())
-        {
-            limits.timeout_p2p
-        } else {
-            limits.timeout
-        };
         let (pool, restrict_resolution) = self.fallback_for(
             &first,
             &sel.probe_pool,
             sel.restrict_resolution,
             sel.specific_requested,
         );
-        let (_, effective, _) = probe_stream(
+        let (source, effective, outcome) = probe_stream(
             &first,
             url,
             false,
-            timeout,
+            ProbeTimeouts {
+                http: limits.timeout,
+                p2p: limits.timeout_p2p,
+            },
             limits.auto_next,
             limits.max_retries,
             pool,
@@ -1149,6 +1198,33 @@ impl StreamService {
         )
         .await
         .map_err(|error| anyhow::anyhow!("{error:?}"))?;
+        // A download's or an item page's probe is as new to RemuxDB as
+        // PlaybackInfo's, which then finds it saved and submits nothing.
+        if outcome == ProbeOutcome::Probed {
+            let mut item = crate::services::MediaResolveService::resolve_item(
+                self.item_id,
+                &self.ctx,
+            )
+            .await
+            .ok()
+            .flatten();
+            if let Some(ref mut it) = item {
+                it.grandparent(
+                    &self
+                        .ctx
+                        .db,
+                )
+                .await
+                .ok();
+            }
+            self.submit_to_remuxdb(
+                &probe_cfg,
+                item.as_ref(),
+                &source,
+                &effective,
+                outcome,
+            );
+        }
         Ok(Some(effective))
     }
 
@@ -1276,15 +1352,6 @@ impl StreamService {
             // gets its refresh when a client requests that stream directly.
             let skip_probe =
                 preferred_probe_id.is_some_and(|preferred| stream.id != preferred);
-            let timeout_secs = if stream
-                .stream_info
-                .as_ref()
-                .map_or(false, |si| si.is_p2p())
-            {
-                timeout_p2p
-            } else {
-                timeout
-            };
             let (pool, restrict_resolution) = self.fallback_for(
                 &stream,
                 &sel.probe_pool,
@@ -1295,7 +1362,10 @@ impl StreamService {
                 &stream,
                 url_opt,
                 skip_probe,
-                timeout_secs,
+                ProbeTimeouts {
+                    http: timeout,
+                    p2p: timeout_p2p,
+                },
                 auto_next,
                 max_retries,
                 pool,
@@ -1425,52 +1495,13 @@ impl StreamService {
                 source: probe_source,
             });
 
-            let remuxdb_enabled = probe_cfg
-                .remuxdb_enabled
-                .unwrap_or(true);
-            let is_remuxdb_kind = item
-                .as_ref()
-                .map_or(false, |it| {
-                    matches!(it.kind, db::MediaKind::Movie | db::MediaKind::Episode)
-                });
-            let item_runtime = item
-                .as_ref()
-                .and_then(|it| it.runtime);
-            if outcome == ProbeOutcome::Cached {
-                debug!(id = %effective_stream.id, "remuxdb: skipping (cached probe or filename guess)");
-            } else if !remuxdb_enabled {
-                debug!(id = %effective_stream.id, "remuxdb: skipping (disabled)");
-            } else if !is_remuxdb_kind {
-                debug!(id = %effective_stream.id, kind = ?item.as_ref().map(|it| &it.kind), "remuxdb: skipping (not movie/episode)");
-            } else if source.is_filename_guess() {
-                debug!(id = %effective_stream.id, "remuxdb: skipping (filename guess, not a real probe)");
-            } else if effective_stream
-                .stream_info
-                .as_ref()
-                .is_some_and(|si| si.is_other_file(source.size))
-            {
-                debug!(id = %effective_stream.id, "remuxdb: skipping (probed file is not the listed release)");
-            } else if implausible_runtime(item_runtime, source.run_time_ticks) {
-                debug!(id = %effective_stream.id, runtime_secs = ?item_runtime, probed_ticks = ?source.run_time_ticks, "remuxdb: skipping (probed duration implausible for the item)");
-            } else if let Some(url) = self
-                .ctx
-                .config
-                .remuxdb_url
-                .clone()
-            {
-                match media_info_from_probe(&source, &effective_stream, item.as_ref()) {
-                    Ok(mi) => {
-                        debug!(id = %effective_stream.id, url = %crate::playback::probe::redact_url(&url), "remuxdb: submitting mediainfo");
-                        let token = probe_cfg
-                            .remuxdb_token
-                            .clone();
-                        tokio::spawn(mi.submit(url, token));
-                    }
-                    Err(reason) => {
-                        warn!(id = %effective_stream.id, reason, "remuxdb: skipping submission");
-                    }
-                }
-            }
+            self.submit_to_remuxdb(
+                &probe_cfg,
+                item.as_ref(),
+                &source,
+                &effective_stream,
+                outcome,
+            );
 
             let allow_subtitle_extraction = match extraction.get(&effective_stream.id) {
                 Some(allow) => *allow,
@@ -1497,6 +1528,39 @@ impl StreamService {
             results,
             specific_requested: sel.specific_requested,
         })
+    }
+
+    /// Warm `source`'s torrent in the background for `hold`; see
+    /// `TorrentManager::warm`. Other sources are left alone.
+    pub(crate) fn warm(
+        ctx: &AppContext,
+        source: &db::Media,
+        resume: Option<f64>,
+        hold: std::time::Duration,
+    ) {
+        let Some((hash, magnet)) = source
+            .stream_info
+            .as_ref()
+            .and_then(|si| {
+                si.descriptor
+                    .torrent_magnet()
+            })
+        else {
+            return;
+        };
+        let hash = hash.to_string();
+        let torrent = ctx
+            .torrent
+            .clone();
+        tokio::spawn(async move {
+            if let Some(torrent) = torrent
+                .read()
+                .await
+                .clone()
+            {
+                torrent.warm(&hash, &magnet, resume, hold);
+            }
+        });
     }
 
     /// Remember which stream a PlaybackInfo answer told the client to play,

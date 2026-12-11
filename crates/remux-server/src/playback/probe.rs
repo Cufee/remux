@@ -9,7 +9,10 @@ use anyhow::{Result, anyhow};
 use isolang::Language;
 use remux_sdks::remux::{MediaSegmentType, MediaSegments, Segment};
 use serde::Deserialize;
-use std::{collections::HashMap, str::FromStr};
+use std::{
+    collections::{HashMap, VecDeque},
+    str::FromStr,
+};
 use tracing::{debug, info, warn};
 use uuid::Uuid;
 
@@ -1444,12 +1447,106 @@ pub(crate) enum ProbeOutcome {
     Probed,
 }
 
+/// How long a probe may run, by the kind of source it reads.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ProbeTimeouts {
+    pub http: u64,
+    pub p2p: u64,
+}
+
+impl ProbeTimeouts {
+    fn of(&self, stream: &db::Media) -> u64 {
+        if stream
+            .stream_info
+            .as_ref()
+            .is_some_and(|si| si.is_p2p())
+        {
+            self.p2p
+        } else {
+            self.http
+        }
+    }
+}
+
+/// Probes running now, by the stream they started from.
+static PROBE_LOCKS: crate::keyed_lock::KeyedLock<Uuid> =
+    crate::keyed_lock::KeyedLock::new();
+
+/// How long a stream that failed its probe keeps pointing at the release that
+/// stood in for it. Long enough to cover the item page's prefetch and the
+/// Play that follows; short enough that a host back up gets its turn again.
+const PROBE_FALLBACK_TTL: std::time::Duration = std::time::Duration::from_secs(15 * 60);
+
+fn probe_fallback_key(stream: Uuid) -> String {
+    format!("probe_fallback:{stream}")
+}
+
+/// The stream's saved probe, when it can be served as is.
+async fn cached_probe(
+    stream: &db::Media,
+    store: &remux_utils::Store,
+) -> Option<(api::MediaSourceInfo, db::Media, ProbeOutcome)> {
+    let cached = stream
+        .probe_data
+        .as_ref()?;
+    if !reuses_cached_probe(stream, cached, store) {
+        debug!(id = %stream.id, "probe cache stale, filename-guess only or of another file, re-probing");
+        return None;
+    }
+    let alive = match stream
+        .stream_info
+        .as_ref()
+        .map(|si| &si.descriptor)
+    {
+        Some(d) => {
+            d.is_alive()
+                .await
+        }
+        None => true,
+    };
+    if !alive {
+        debug!(id = %stream.id, "probe cache hit but url dead, falling through to fallback");
+        return None;
+    }
+    debug!(id = %stream.id, "probe cache hit, url alive");
+    let mut info = api::MediaSourceInfo::from(stream.clone());
+    apply_video_bitrate_fallback(&mut info.media_streams, info.bitrate);
+    Some((info, stream.clone(), ProbeOutcome::Cached))
+}
+
+/// The release a recent probe of `stream` fell back to, when its probe is
+/// saved. Without it every PlaybackInfo would try the failing stream again
+/// first, which costs up to its whole timeout.
+async fn remembered_fallback(
+    stream: &db::Media,
+    fallbacks: &[(db::Media, String)],
+    db: &sqlx::SqlitePool,
+    store: &remux_utils::Store,
+) -> Option<(api::MediaSourceInfo, db::Media, ProbeOutcome)> {
+    let id = *store.get::<Uuid>(probe_fallback_key(stream.id))?;
+    let (listed, _) = fallbacks
+        .iter()
+        .find(|(candidate, _)| candidate.id == id)?;
+    // The pool was loaded before that probe saved its result.
+    let saved = db::Media::get_by_id(db, &id)
+        .await
+        .ok()
+        .flatten()?;
+    let effective = db::Media {
+        probe_data: saved.probe_data,
+        ..listed.clone()
+    };
+    let hit = cached_probe(&effective, store).await?;
+    debug!(id = %stream.id, fallback = %id, "reusing the release a recent probe fell back to");
+    Some(hit)
+}
+
 /// Resolve probe data for a single source: cache hit → skip → live probe with fallback.
 pub(crate) async fn probe_stream(
     stream: &db::Media,
     url_opt: Option<String>,
     skip_probe: bool,
-    timeout_secs: u64,
+    timeouts: ProbeTimeouts,
     auto_next_stream: bool,
     max_retries: usize,
     probe_pool: &[db::Media],
@@ -1467,7 +1564,8 @@ pub(crate) async fn probe_stream(
         // completed probe (see `is_reusable_probe_cache` above).
         if apply_filename_guess(&mut info, stream) {
             let persisted = crate::conversions::filename_guess_persist_payload(&info);
-            if let Err(e) = db::Media::save_probe_data(db, &stream.id, &persisted).await
+            if let Err(e) =
+                db::Media::save_probe_guess(db, &stream.id, &persisted).await
             {
                 warn!(id = %stream.id, error = %e, "failed to persist filename-guessed probe data");
             }
@@ -1483,46 +1581,57 @@ pub(crate) async fn probe_stream(
                 || (is_reusable_probe_cache(cached)
                     && !reuses_cached_probe(stream, cached, store))
         });
-    if let Some(cached) = &stream.probe_data {
-        if reuses_cached_probe(stream, cached, store) {
-            let alive = match stream
-                .stream_info
-                .as_ref()
-                .map(|si| &si.descriptor)
-            {
-                Some(d) => {
-                    d.is_alive()
-                        .await
-                }
-                None => true,
-            };
-            if alive {
-                debug!(id = %stream.id, "probe cache hit, url alive");
-                let mut info = api::MediaSourceInfo::from(stream.clone());
-                apply_video_bitrate_fallback(&mut info.media_streams, info.bitrate);
-                return Ok((info, stream.clone(), ProbeOutcome::Cached));
-            }
-            debug!(id = %stream.id, "probe cache hit but url dead, falling through to fallback");
-        } else {
-            debug!(id = %stream.id, "probe cache stale, filename-guess only or of another file, re-probing");
+    if let Some(hit) = cached_probe(stream, store).await {
+        return Ok(hit);
+    }
+    // What this request may fall back to; a remembered fallback must be one.
+    let fallbacks = select_candidates(
+        stream,
+        probe_pool,
+        auto_next_stream,
+        max_retries,
+        restrict_resolution,
+        port,
+    );
+    if let Some(hit) = remembered_fallback(stream, &fallbacks, db, store).await {
+        return Ok(hit);
+    }
+    // One probe per stream at a time. The item page's prefetch probes what
+    // Play will, and clients send PlaybackInfo more than once, so a request
+    // that finds a probe running waits for it and reuses its result.
+    let _probing = PROBE_LOCKS
+        .lock(stream.id)
+        .await;
+    if let Some(saved) = db::Media::get_by_id(db, &stream.id)
+        .await
+        .ok()
+        .flatten()
+        .filter(|saved| saved.probe_data != stream.probe_data)
+    {
+        let reloaded = db::Media {
+            probe_data: saved.probe_data,
+            ..stream.clone()
+        };
+        if let Some(hit) = cached_probe(&reloaded, store).await {
+            return Ok(hit);
         }
+    }
+    if let Some(hit) = remembered_fallback(stream, &fallbacks, db, store).await {
+        return Ok(hit);
     }
     let result = probe_with_fallback(
         stream.clone(),
         url_opt,
-        timeout_secs,
+        timeouts,
         auto_next_stream,
         max_retries,
         probe_pool,
         restrict_resolution,
         port,
         db,
-        move |url, headers| {
-            probe_media_with(
-                &url,
-                headers.as_deref(),
-                Some(std::time::Duration::from_secs(timeout_secs)),
-            )
+        Some(store),
+        move |url, headers, timeout| {
+            probe_media_with(&url, headers.as_deref(), Some(timeout))
         },
     )
     .await;
@@ -1568,54 +1677,66 @@ fn select_candidates(
     if !auto_next_stream {
         return vec![];
     }
-    let pri_p2p = primary
-        .stream_info
-        .as_ref()
-        .map_or(false, |si| si.is_p2p());
+    let is_p2p = |m: &db::Media| {
+        m.stream_info
+            .as_ref()
+            .map_or(false, |si| si.is_p2p())
+    };
+    let pri_p2p = is_p2p(primary);
     let pri_res = primary
         .stream_info
         .as_ref()
         .and_then(|si| si.resolution_tag());
-    probe_pool
+    let (mut same, mut other): (VecDeque<_>, VecDeque<_>) = probe_pool
         .iter()
         .filter(|c| {
-            if c.id == primary.id {
-                return false;
-            }
-            let c_p2p = c
-                .stream_info
-                .as_ref()
-                .map_or(false, |si| si.is_p2p());
-            if c_p2p != pri_p2p {
-                return false;
-            }
-            if restrict_resolution {
-                let c_res = c
-                    .stream_info
-                    .as_ref()
-                    .and_then(|si| si.resolution_tag());
-                if c_res != pri_res {
-                    return false;
-                }
-            }
-            true
+            c.id != primary.id
+                && (!restrict_resolution
+                    || c.stream_info
+                        .as_ref()
+                        .and_then(|si| si.resolution_tag())
+                        == pri_res)
         })
-        // In group-cascade mode (restrict_resolution=false) try all candidates;
-        // otherwise honour the configured retry cap.
-        .take(if restrict_resolution {
-            max_retries
-        } else {
-            usize::MAX
-        })
-        .filter_map(|c| {
-            let url = c
-                .stream_info
-                .as_ref()?
-                .descriptor
-                .server_input(c.id, port);
-            Some((c.clone(), url))
-        })
-        .collect()
+        .partition(|c| is_p2p(c) == pri_p2p);
+    // For auto-play, releases of the other kind take turns with those of the
+    // primary's kind: a web host that is down or refuses the link (403, 5xx,
+    // a placeholder playlist) would otherwise end playback while torrents of
+    // the same release sit below it, and the reverse for a dead swarm.
+    // `probe_with_fallback` runs the two kinds side by side. A stream
+    // group's cascade (restrict_resolution=false) keeps to the primary's
+    // kind: running both would let a later group's release win over the
+    // group the user's order put first.
+    if !restrict_resolution {
+        other.clear();
+    }
+    let mut same_turn = false;
+    std::iter::from_fn(|| {
+        same_turn = !same_turn;
+        match same_turn {
+            true => same
+                .pop_front()
+                .or_else(|| other.pop_front()),
+            false => other
+                .pop_front()
+                .or_else(|| same.pop_front()),
+        }
+    })
+    // In group-cascade mode (restrict_resolution=false) try all candidates;
+    // otherwise honour the configured retry cap.
+    .take(if restrict_resolution {
+        max_retries
+    } else {
+        usize::MAX
+    })
+    .filter_map(|c| {
+        let url = c
+            .stream_info
+            .as_ref()?
+            .descriptor
+            .server_input(c.id, port);
+        Some((c.clone(), url))
+    })
+    .collect()
 }
 
 /// Whether ffprobe refused the stream because it is an HLS master playlist
@@ -1672,19 +1793,22 @@ const P2P_PROBE_HEDGE: std::time::Duration = if cfg!(test) {
 async fn probe_with_fallback<F>(
     primary: db::Media,
     primary_url: Option<String>,
-    timeout_secs: u64,
+    timeouts: ProbeTimeouts,
     auto_next_stream: bool,
     max_retries: usize,
     probe_pool: &[db::Media],
     restrict_resolution: bool,
     port: u16,
     db: &sqlx::SqlitePool,
+    // Where to remember the release that stood in for a failed primary.
+    remember: Option<&remux_utils::Store>,
     probe_fn: F,
 ) -> axum_anyhow::ApiResult<(api::MediaSourceInfo, db::Media)>
 where
     F: Fn(
             String,
             Option<String>,
+            std::time::Duration,
         )
             -> anyhow::Result<(api::MediaSourceInfo, remux_sdks::remux::MediaSegments)>
         + Clone
@@ -1700,56 +1824,79 @@ where
         port,
     );
 
-    let mut queue = std::iter::once((primary.clone(), primary_url))
-        .chain(
-            candidates
-                .into_iter()
-                .map(|(m, u)| (m, Some(u))),
-        )
-        .filter_map(|(stream, url)| match url {
-            Some(url) => Some((stream, url)),
-            None => {
-                warn!(id = %stream.id, "skipping stream with no URL");
-                None
-            }
-        })
-        .peekable();
-    // A torrent's probe is slow when its swarm is, and waiting out the whole
-    // timeout before the next release starts costs that timeout on every
-    // slow swarm. P2P candidates therefore start one after another
+    let is_p2p = |m: &db::Media| {
+        m.stream_info
+            .as_ref()
+            .is_some_and(|si| si.is_p2p())
+    };
+    let primary_p2p = is_p2p(&primary);
+    // Two lanes. A torrent's probe is slow when its swarm is, and waiting
+    // out the whole timeout before the next release starts costs that
+    // timeout on every slow swarm, so torrents start one after another
     // `P2P_PROBE_HEDGE` apart while none has answered, and the first to
-    // probe well wins. Other sources keep the one-at-a-time cascade: a debrid
-    // or IPTV account may limit concurrent connections.
-    let hedge = primary
-        .stream_info
-        .as_ref()
-        .is_some_and(|si| si.is_p2p())
-        .then_some(P2P_PROBE_HEDGE);
+    // probe well wins. Other sources go one at a time: a debrid or IPTV
+    // account may limit concurrent connections. The lane the primary is not
+    // in opens `P2P_PROBE_HEDGE` after the primary started, or as soon as
+    // nothing else is probing.
+    let (mut p2p_lane, mut other_lane): (VecDeque<_>, VecDeque<_>) =
+        std::iter::once((primary.clone(), primary_url))
+            .chain(
+                candidates
+                    .into_iter()
+                    .map(|(m, u)| (m, Some(u))),
+            )
+            .filter_map(|(stream, url)| match url {
+                Some(url) => Some((stream, url)),
+                None => {
+                    warn!(id = %stream.id, "skipping stream with no URL");
+                    None
+                }
+            })
+            .partition(|(stream, _)| is_p2p(stream));
     let total_available = probe_pool.len();
     let mut attempts = 0usize;
     // Why the requested stream itself failed, kept as the cause of the
     // final error (see `is_rejected_master_playlist`).
     let mut primary_error: Option<anyhow::Error> = None;
     let mut running = futures::stream::FuturesUnordered::new();
-    let mut last_start = tokio::time::Instant::now();
+    let started = tokio::time::Instant::now();
+    let other_lane_opens = started + P2P_PROBE_HEDGE;
+    let mut next_p2p_start = if primary_p2p {
+        started
+    } else {
+        other_lane_opens
+    };
+    let mut others_running = 0usize;
+    // The primary finished without being returned: it failed.
+    let mut primary_failed = false;
 
     loop {
-        let start_next = running.is_empty()
-            || (hedge.is_some_and(|hedge| last_start.elapsed() >= hedge)
-                && queue
-                    .peek()
-                    .is_some());
-        if start_next {
-            let Some((stream, url)) = queue.next() else {
-                break;
-            };
+        let now = tokio::time::Instant::now();
+        let idle = running.is_empty();
+        let other_waiting = others_running == 0 && !other_lane.is_empty();
+        let other_ready =
+            other_waiting && (idle || !primary_p2p || now >= other_lane_opens);
+        let p2p_ready = !p2p_lane.is_empty() && (idle || now >= next_p2p_start);
+        // The primary's own lane goes first when both could start.
+        let next = if p2p_ready && (primary_p2p || !other_ready) {
+            next_p2p_start = now + P2P_PROBE_HEDGE;
+            p2p_lane.pop_front()
+        } else if other_ready {
+            other_lane.pop_front()
+        } else {
+            None
+        };
+        if let Some((stream, url)) = next {
             attempts += 1;
+            if !is_p2p(&stream) {
+                others_running += 1;
+            }
             if stream.id != primary.id {
                 info!(
                     failed_id = %primary.id,
                     next_id = %stream.id,
                     next_url = %redact_url(&url),
-                    hedged = !running.is_empty(),
+                    hedged = !idle,
                     "probe failed, trying next matching stream"
                 );
             }
@@ -1764,27 +1911,33 @@ where
                 });
             let f = probe_fn.clone();
             let url2 = url.clone();
+            let timeout = std::time::Duration::from_secs(timeouts.of(&stream));
             running.push(async move {
                 let result = tokio::time::timeout(
-                    std::time::Duration::from_secs(timeout_secs),
-                    tokio::task::spawn_blocking(move || f(url2, headers)),
+                    timeout,
+                    tokio::task::spawn_blocking(move || f(url2, headers, timeout)),
                 )
                 .await;
                 (stream, url, result)
             });
-            last_start = tokio::time::Instant::now();
             continue;
         }
+        if idle {
+            break;
+        }
+        let wake = [
+            (other_waiting && !other_ready).then_some(other_lane_opens),
+            (!p2p_lane.is_empty() && !p2p_ready).then_some(next_p2p_start),
+        ]
+        .into_iter()
+        .flatten()
+        .min();
 
-        let finished = match hedge.filter(|_| {
-            queue
-                .peek()
-                .is_some()
-        }) {
-            Some(hedge) => {
+        let finished = match wake {
+            Some(wake) => {
                 tokio::select! {
                     finished = futures::StreamExt::next(&mut running) => finished,
-                    _ = tokio::time::sleep_until(last_start + hedge) => continue,
+                    _ = tokio::time::sleep_until(wake) => continue,
                 }
             }
             None => futures::StreamExt::next(&mut running).await,
@@ -1792,7 +1945,12 @@ where
         let Some((stream, url, probe_result)) = finished else {
             continue;
         };
+        if !is_p2p(&stream) {
+            others_running -= 1;
+        }
         let is_retry = stream.id != primary.id;
+        // Every outcome but success returns below.
+        primary_failed |= !is_retry;
 
         match probe_result {
             Ok(Ok(Ok((mut probed, segments)))) => {
@@ -1862,6 +2020,15 @@ where
                         attempt = attempts,
                         "probe succeeded on fallback stream"
                     );
+                    // Only a primary that failed; one still probing when a
+                    // hedged release won may well play.
+                    if primary_failed && let Some(store) = remember {
+                        store.save(
+                            probe_fallback_key(primary.id),
+                            stream.id,
+                            PROBE_FALLBACK_TTL,
+                        );
+                    }
                 }
                 // Probes still running are dropped here; their ffprobe stops
                 // at its own deadline.
@@ -1877,7 +2044,7 @@ where
                 warn!(url = %redact_url(&url), error = %e, "probe task panicked");
             }
             Err(_) => {
-                warn!(url = %redact_url(&url), timeout = timeout_secs, "probe timed out");
+                warn!(url = %redact_url(&url), timeout = timeouts.of(&stream), "probe timed out");
             }
         }
     }
@@ -2510,12 +2677,13 @@ mod probe_tests {
     ) -> impl Fn(
         String,
         Option<String>,
+        std::time::Duration,
     ) -> anyhow::Result<(api::MediaSourceInfo, MediaSegments)>
     + Clone
     + Send
     + 'static {
         let q = Arc::new(Mutex::new(VecDeque::from(results)));
-        move |_url: String, _headers: Option<String>| {
+        move |_url: String, _headers: Option<String>, _timeout: std::time::Duration| {
             q.lock()
                 .unwrap()
                 .pop_front()
@@ -2562,12 +2730,37 @@ mod probe_tests {
     }
 
     #[test]
-    fn p2p_mismatch_excluded() {
+    fn auto_play_falls_back_to_the_other_kind_too() {
         let primary = http_media("http://a.example.com");
         let p2p = p2p_media();
-        let all = vec![primary.clone(), p2p];
+        let other = http_media("http://b.example.com");
+        let all = vec![primary.clone(), p2p.clone(), other.clone()];
+        let result = select_candidates(&primary, &all, true, 10, true, 3000);
+        let ids: Vec<_> = result
+            .iter()
+            .map(|(m, _)| m.id)
+            .collect();
+        assert_eq!(ids, vec![other.id, p2p.id]);
+
+        // The retry cap is shared, and the other kind gets its turn within it
+        // however many releases of the primary's kind are listed.
+        let mut all = vec![primary.clone()];
+        all.extend((0..3).map(|i| http_media(&format!("http://s{i}.example.com"))));
+        all.push(p2p.clone());
+        let result = select_candidates(&primary, &all, true, 2, true, 3000);
+        let ids: Vec<_> = result
+            .iter()
+            .map(|(m, _)| m.id)
+            .collect();
+        assert_eq!(ids, vec![all[1].id, p2p.id]);
+
+        // A stream group's cascade keeps to the primary's kind.
         let result = select_candidates(&primary, &all, true, 10, false, 3000);
-        assert!(result.is_empty());
+        assert!(
+            result
+                .iter()
+                .all(|(m, _)| m.id != p2p.id)
+        );
     }
 
     #[test]
@@ -2627,13 +2820,14 @@ mod probe_tests {
         let result = probe_with_fallback(
             primary,
             Some("http://a.example.com".to_string()),
-            10,
+            ProbeTimeouts { http: 10, p2p: 10 },
             false,
             0,
             &all,
             false,
             3000,
             &db,
+            None,
             queued_probe(vec![video_probe()]),
         )
         .await;
@@ -2666,14 +2860,15 @@ mod probe_tests {
         let result = probe_with_fallback(
             primary,
             Some("http://a.example.com".to_string()),
-            10,
+            ProbeTimeouts { http: 10, p2p: 10 },
             false,
             0,
             &all,
             false,
             3000,
             &db,
-            move |_url, headers| {
+            None,
+            move |_url, headers, _timeout| {
                 *seen2
                     .lock()
                     .unwrap() = Some(headers);
@@ -2700,13 +2895,14 @@ mod probe_tests {
         let result = probe_with_fallback(
             primary,
             Some("http://127.0.0.1:3000/stream/torrent".to_string()),
-            10,
+            ProbeTimeouts { http: 10, p2p: 10 },
             false,
             0,
             &all,
             false,
             3000,
             &db,
+            None,
             queued_probe(vec![video_probe()]),
         )
         .await;
@@ -2739,14 +2935,15 @@ mod probe_tests {
         let result = probe_with_fallback(
             slow,
             Some(slow_url.clone()),
-            10,
+            ProbeTimeouts { http: 10, p2p: 10 },
             true,
             3,
             &all,
             false,
             3000,
             &db,
-            move |url, _headers| {
+            None,
+            move |url, _headers, _timeout| {
                 calls2
                     .lock()
                     .unwrap()
@@ -2774,6 +2971,125 @@ mod probe_tests {
         assert!(calls[1] >= P2P_PROBE_HEDGE, "probes started at {calls:?}");
     }
 
+    /// A web link that hangs must not hold up the torrents of the same
+    /// release: the first one starts `P2P_PROBE_HEDGE` after it and plays,
+    /// while the second web link waits for the first to finish.
+    #[tokio::test]
+    async fn a_hanging_web_link_falls_back_to_a_torrent() {
+        let db = test_db().await;
+        let store = remux_utils::Store::new(16);
+        let hanging = http_media("http://hanging.example.com");
+        let hanging_id = hanging.id;
+        let torrent = p2p_media();
+        let torrent_id = torrent.id;
+        let all = vec![
+            hanging.clone(),
+            http_media("http://second.example.com"),
+            torrent,
+        ];
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let calls2 = calls.clone();
+        let started = std::time::Instant::now();
+
+        let result = probe_with_fallback(
+            hanging,
+            Some("http://hanging.example.com".to_string()),
+            ProbeTimeouts { http: 10, p2p: 10 },
+            true,
+            3,
+            &all,
+            true,
+            3000,
+            &db,
+            Some(&store),
+            move |url, _headers, _timeout| {
+                calls2
+                    .lock()
+                    .unwrap()
+                    .push((url.clone(), started.elapsed()));
+                if url.starts_with("http://hanging") {
+                    std::thread::sleep(std::time::Duration::from_secs(3));
+                    return Err(anyhow!("Server returned 5XX Server Error reply"));
+                }
+                video_probe()
+            },
+        )
+        .await;
+
+        let (_, effective) = result.unwrap();
+        assert_eq!(effective.id, torrent_id);
+        let calls = calls
+            .lock()
+            .unwrap()
+            .clone();
+        assert_eq!(calls.len(), 2, "probes started: {calls:?}");
+        assert!(
+            !calls[1]
+                .0
+                .starts_with("http://second"),
+            "probes started: {calls:?}"
+        );
+        assert!(calls[1].1 >= P2P_PROBE_HEDGE, "probes started: {calls:?}");
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "took {:?}",
+            started.elapsed()
+        );
+        // The web link had not failed yet when the torrent won, so it is
+        // not marked as standing in for it.
+        assert!(
+            store
+                .get::<Uuid>(probe_fallback_key(hanging_id))
+                .is_none()
+        );
+    }
+
+    /// A web link that fails at once moves on without waiting for the hedge:
+    /// the next web link first, then the torrent.
+    #[tokio::test]
+    async fn failed_web_links_fall_through_to_a_torrent() {
+        let db = test_db().await;
+        let store = remux_utils::Store::new(16);
+        let first = http_media("http://first.example.com");
+        let first_id = first.id;
+        let torrent = p2p_media();
+        let torrent_id = torrent.id;
+        let all = vec![
+            first.clone(),
+            http_media("http://second.example.com"),
+            torrent,
+        ];
+
+        let result = probe_with_fallback(
+            first,
+            Some("http://first.example.com".to_string()),
+            ProbeTimeouts { http: 10, p2p: 10 },
+            true,
+            3,
+            &all,
+            true,
+            3000,
+            &db,
+            Some(&store),
+            queued_probe(vec![
+                Err(anyhow!("Server returned 403 Forbidden")),
+                Err(anyhow!("Server returned 404 Not Found")),
+                video_probe(),
+            ]),
+        )
+        .await;
+
+        let (_, effective) = result.unwrap();
+        assert_eq!(effective.id, torrent_id);
+        // The next PlaybackInfo goes straight to the torrent.
+        assert_eq!(
+            store
+                .get::<Uuid>(probe_fallback_key(first_id))
+                .map(|id| *id),
+            Some(torrent_id)
+        );
+    }
+
     /// An empty probe is not a success: a source whose segments are gone would
     /// otherwise be handed to playback, which starts a transcode that produces
     /// no stream instead of trying the next source.
@@ -2789,13 +3105,14 @@ mod probe_tests {
         let result = probe_with_fallback(
             primary,
             Some("http://dead.example.com".to_string()),
-            10,
+            ProbeTimeouts { http: 10, p2p: 10 },
             true,
             1,
             &sources,
             false,
             3000,
             &db,
+            None,
             queued_probe(vec![empty_probe(), video_probe()]),
         )
         .await;
@@ -2818,13 +3135,14 @@ mod probe_tests {
         let result = probe_with_fallback(
             primary,
             Some("http://a.example.com".to_string()),
-            10,
+            ProbeTimeouts { http: 10, p2p: 10 },
             true,
             5,
             &all,
             false,
             3000,
             &db,
+            None,
             queued_probe(vec![Err(anyhow!("primary failed")), video_probe()]),
         )
         .await;
@@ -2844,13 +3162,14 @@ mod probe_tests {
         let result = probe_with_fallback(
             primary,
             Some("http://a.example.com".to_string()),
-            10,
+            ProbeTimeouts { http: 10, p2p: 10 },
             true,
             5,
             &all,
             false,
             3000,
             &db,
+            None,
             queued_probe(vec![Err(anyhow!("fail")), Err(anyhow!("fail"))]),
         )
         .await;
@@ -2884,13 +3203,14 @@ mod probe_tests {
         let result = probe_with_fallback(
             primary,
             Some("http://a.example.com".to_string()),
-            10,
+            ProbeTimeouts { http: 10, p2p: 10 },
             true,
             5,
             &all,
             false,
             3000,
             &db,
+            None,
             queued_probe(vec![short_probe, video_probe()]),
         )
         .await;
@@ -2924,13 +3244,14 @@ mod probe_tests {
         let (_, effective) = probe_with_fallback(
             trailer,
             Some("http://a.example.com".to_string()),
-            10,
+            ProbeTimeouts { http: 10, p2p: 10 },
             true,
             5,
             &all,
             false,
             3000,
             &db,
+            None,
             queued_probe(vec![short_probe]),
         )
         .await
@@ -2946,13 +3267,14 @@ mod probe_tests {
         let result = probe_with_fallback(
             primary,
             None, // no URL — will be skipped without incrementing attempts
-            10,
+            ProbeTimeouts { http: 10, p2p: 10 },
             false,
             0,
             &all,
             false,
             3000,
             &db,
+            None,
             queued_probe(vec![]),
         )
         .await;
@@ -2973,13 +3295,14 @@ mod probe_tests {
         let result = probe_with_fallback(
             primary,
             Some("http://s0.example.com".to_string()),
-            10,
+            ProbeTimeouts { http: 10, p2p: 10 },
             true,
             1, // max_retries=1, but restrict_resolution=false → cascade
             &sources,
             false,
             3000,
             &db,
+            None,
             queued_probe(vec![
                 Err(anyhow!("fail")),
                 Err(anyhow!("fail")),
@@ -3011,13 +3334,14 @@ mod probe_tests {
         let result = probe_with_fallback(
             primary,
             Some("http://a.example.com".into()),
-            10,
+            ProbeTimeouts { http: 10, p2p: 10 },
             true,
             5,
             &probe_pool,
             false,
             3000,
             &db,
+            None,
             queued_probe(vec![
                 Err(anyhow!("fail")),
                 Err(anyhow!("fail")),
@@ -3079,6 +3403,57 @@ mod probe_tests {
             external_ids,
             ..Default::default()
         }
+    }
+
+    /// A filename guess written for a lower-ranked source must not replace a
+    /// real probe saved meanwhile: PlaybackInfo would probe that source again
+    /// instead of reusing the result.
+    #[tokio::test]
+    async fn a_filename_guess_never_replaces_a_saved_probe() {
+        let db = test_db().await;
+        let movie = test_movie("test:guess:1", "Guess Movie");
+        let unprobed = test_movie("test:guess:2", "Unprobed Movie");
+        db::Media::insert(&db, &[movie.clone(), unprobed.clone()])
+            .await
+            .unwrap();
+        let (probe, _) = video_probe().unwrap();
+        db::Media::save_probe_data(&db, &movie.id, &probe)
+            .await
+            .unwrap();
+        let guess =
+            crate::conversions::filename_guess_persist_payload(&api::MediaSourceInfo {
+                media_streams: vec![MediaStream {
+                    type_: MediaStreamType::Audio,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            });
+        for id in [movie.id, unprobed.id] {
+            db::Media::save_probe_guess(&db, &id, &guess)
+                .await
+                .unwrap();
+        }
+        let saved = |id| {
+            let db = db.clone();
+            async move {
+                db::Media::get_by_id(&db, &id)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .probe_data
+                    .unwrap()
+            }
+        };
+        assert!(
+            !saved(movie.id)
+                .await
+                .is_filename_guess()
+        );
+        assert!(
+            saved(unprobed.id)
+                .await
+                .is_filename_guess()
+        );
     }
 
     #[tokio::test]

@@ -333,6 +333,86 @@ async fn report_item_id(
     .await
 }
 
+/// In an episode's last minutes, prefetch the next one as its item page would
+/// (`playback::prewarm`), so it starts like a title whose page was open.
+/// Once per play session.
+async fn prewarm_next_episode(
+    state: &AppState,
+    session: &auth::AuthSession,
+    psid: &str,
+    item_id: Uuid,
+    position_ticks: Option<i64>,
+) {
+    /// Within this much of the end; under the prefetch's warm hold, so the
+    /// next episode's torrent is still warm when it starts.
+    const BEFORE_END_SECS: i64 = 4 * 60;
+    let key = format!("prewarm_next:{psid}");
+    if state
+        .ctx
+        .store
+        .get::<()>(&key)
+        .is_some()
+    {
+        return;
+    }
+    let Some(position) = position_ticks.map(|ticks| ticks / 10_000_000) else {
+        return;
+    };
+    let Ok(Some(episode)) = db::Media::get_by_id(
+        &state
+            .ctx
+            .db,
+        &item_id,
+    )
+    .await
+    else {
+        return;
+    };
+    let (Some(runtime), Some(series), Some(season), Some(index)) = (
+        episode.runtime,
+        episode.grandparent_id,
+        episode.parent_idx,
+        episode.idx,
+    ) else {
+        return;
+    };
+    if episode.kind != db::MediaKind::Episode || runtime - position > BEFORE_END_SECS {
+        return;
+    }
+    let next = sqlx::query_as::<_, db::Media>(
+        "SELECT * FROM media WHERE grandparent_id = ?1 AND kind = 'episode' \
+         AND (parent_idx > ?2 OR (parent_idx = ?2 AND idx > ?3)) \
+         ORDER BY parent_idx ASC, idx ASC LIMIT 1",
+    )
+    .bind(series)
+    .bind(season)
+    .bind(index)
+    .fetch_optional(
+        &state
+            .ctx
+            .db,
+    )
+    .await;
+    // Marked only once a prefetch started; while both are busy, the next
+    // progress report tries again.
+    let started = match next {
+        Ok(Some(next)) => crate::api::playback::prewarm(
+            &state.ctx,
+            &session.user,
+            &session.device,
+            next.id,
+        ),
+        Ok(None) => true,
+        Err(_) => false,
+    };
+    if started {
+        state
+            .ctx
+            .store
+            .save(key, (), Duration::from_secs(12 * 3600));
+    }
+}
+
 #[post("/sessions/playing/progress")]
 pub async fn report_playback_progress(
     State(state): State<AppState>,
@@ -421,6 +501,10 @@ pub async fn report_playback_progress(
                 &data,
             )
             .await;
+        }
+        if let Some(item_id) = item_id {
+            prewarm_next_episode(&state, &session, psid, item_id, data.position_ticks)
+                .await;
         }
         state
             .ctx

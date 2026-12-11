@@ -6480,6 +6480,11 @@ pub struct MediaSegments {
     pub recap: Option<Segment>,
     pub preview: Option<Segment>,
     pub commercial: Option<Segment>,
+    /// Read from chapters by their whole titles. Probes saved earlier, here
+    /// or on another server, matched a word anywhere in a title, so a scene
+    /// called "Introducing Buzz" became an intro.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub whole_titles: bool,
 }
 
 impl MediaSegments {
@@ -6569,6 +6574,28 @@ pub struct MediaSegmentDto {
     pub r#type: MediaSegmentType,
     pub start_ticks: i64,
     pub end_ticks: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remux: Option<MediaSegmentRemuxInfo>,
+}
+
+/// Where a segment's times come from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SegmentOrigin {
+    /// A release's own chapter markers.
+    Chapters,
+    /// IntroDB, measured on whichever release its contributors played.
+    Introdb,
+}
+
+/// Where a segment came from, so a client can judge whether its times fit
+/// the release it plays.
+#[dto]
+pub struct MediaSegmentRemuxInfo {
+    pub origin: Option<SegmentOrigin>,
+    /// The `MediaSourceId` the request named, on chapters that are that
+    /// release's own. Chapters without it may be another release's.
+    pub media_source_id: Option<Uuid>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

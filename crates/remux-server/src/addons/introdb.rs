@@ -83,10 +83,15 @@ impl SegmentAddon for IntroDbAddon {
                 .is_some()
     }
 
+    fn origin(&self) -> remux_sdks::remux::SegmentOrigin {
+        remux_sdks::remux::SegmentOrigin::Introdb
+    }
+
     async fn segment_fetch(
         &self,
         media: &db::Media,
         _ctx: &AppContext,
+        _releases: Option<&[db::Media]>,
     ) -> Result<MediaSegments> {
         let imdb_id = media
             .grandparent

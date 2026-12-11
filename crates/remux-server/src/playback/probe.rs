@@ -538,25 +538,64 @@ fn parse_frame_rate(s: &str) -> Option<f64> {
     if fps > 0.0 { Some(fps) } else { None }
 }
 
+/// The segment a chapter marks, when its whole title names one. Blu-ray
+/// chapters are mostly scene titles, so a word inside one proves nothing:
+/// Toy Story's "Opening Credits" and Blade Runner's "Credits and Forward"
+/// open the film, and "The Buzz Lightyear Commercial" is a scene. Releases
+/// carry no ads, so no chapter is a commercial.
 fn chapter_title_to_type(title: &str) -> Option<MediaSegmentType> {
-    let t = title.to_ascii_lowercase();
-    if t.contains("intro") {
-        Some(MediaSegmentType::Intro)
-    } else if t.contains("recap") {
-        Some(MediaSegmentType::Recap)
-    } else if t.contains("credits") || t.contains("outro") {
-        Some(MediaSegmentType::Outro)
-    } else if t.contains("preview") {
-        Some(MediaSegmentType::Preview)
-    } else if t.contains("commercial") || t.contains(" ad ") || t.eq("ad") {
-        Some(MediaSegmentType::Commercial)
-    } else {
-        None
+    let lower = title.to_lowercase();
+    let words: Vec<&str> = lower
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .skip_while(|w| {
+            *w == "chapter"
+                || w.chars()
+                    .all(|c| c.is_ascii_digit())
+        })
+        .collect();
+    match words
+        .join(" ")
+        .as_str()
+    {
+        "intro" | "opening" | "op" | "opening credits" | "opening titles"
+        | "opening theme" | "title sequence" => Some(MediaSegmentType::Intro),
+        "recap" | "previously" => Some(MediaSegmentType::Recap),
+        t if t.starts_with("previously on") => Some(MediaSegmentType::Recap),
+        "outro" | "ending" | "ed" | "credits" | "end credits" | "ending credits"
+        | "closing credits" | "end titles" => Some(MediaSegmentType::Outro),
+        "preview" | "next episode" | "next time" | "next episode preview" => {
+            Some(MediaSegmentType::Preview)
+        }
+        _ => None,
     }
 }
 
+/// `segments` without what no release's chapters can mean: a commercial, or
+/// credits that start in the first half. Probes saved before the stricter
+/// title matching above still carry both.
+pub(crate) fn plausible_chapter_segments(
+    mut segments: MediaSegments,
+    run_time_ticks: Option<i64>,
+) -> MediaSegments {
+    segments.commercial = None;
+    if segments
+        .outro
+        .as_ref()
+        .is_some_and(|outro| {
+            run_time_ticks.is_none_or(|runtime| outro.start_ticks < runtime / 2)
+        })
+    {
+        segments.outro = None;
+    }
+    segments
+}
+
 fn chapters_to_segments(chapters: &[FfprobeChapter]) -> MediaSegments {
-    let mut segs = MediaSegments::default();
+    let mut segs = MediaSegments {
+        whole_titles: true,
+        ..Default::default()
+    };
     for ch in chapters {
         let title = ch
             .tags
@@ -2072,6 +2111,57 @@ where
 #[cfg(test)]
 mod probe_tests {
     use super::*;
+
+    /// Titles from live releases: only a chapter whose whole title names a
+    /// segment marks one, and saved credits in a film's first half or a
+    /// commercial (Toy Story's scene of that name) never reach a client.
+    #[test]
+    fn chapter_titles_mark_segments_only_by_name() {
+        use MediaSegmentType as T;
+        for (title, expected) in [
+            ("End Credits", Some(T::Outro)),
+            ("Credits", Some(T::Outro)),
+            ("Opening Credits", Some(T::Intro)),
+            ("Chapter 02 - Opening", Some(T::Intro)),
+            ("Previously on The Pitt", Some(T::Recap)),
+            ("Preview", Some(T::Preview)),
+            ("Credits and Forward", None),
+            ("The Buzz Lightyear Commercial", None),
+            ("Introducing Buzz", None),
+            ("Main Titles", None),
+        ] {
+            assert_eq!(chapter_title_to_type(title), expected, "{title}");
+        }
+
+        let seg = |start: i64, end: i64| {
+            Some(Segment {
+                start_ticks: start * 10_000_000,
+                end_ticks: end * 10_000_000,
+            })
+        };
+        let runtime = Some(4885 * 10_000_000);
+        let saved = MediaSegments {
+            outro: seg(122, 240),
+            commercial: seg(2786, 2840),
+            intro: seg(0, 90),
+            ..Default::default()
+        };
+        assert_eq!(
+            plausible_chapter_segments(saved, runtime),
+            MediaSegments {
+                intro: seg(0, 90),
+                ..Default::default()
+            }
+        );
+        let end_credits = MediaSegments {
+            outro: seg(4700, 4885),
+            ..Default::default()
+        };
+        assert_eq!(
+            plausible_chapter_segments(end_credits.clone(), runtime),
+            end_credits
+        );
+    }
 
     #[test]
     fn only_ffmpegs_master_playlist_rejection_counts() {

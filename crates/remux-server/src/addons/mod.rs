@@ -1289,10 +1289,14 @@ pub trait StreamAddon: Send + Sync {
 #[async_trait]
 pub trait SegmentAddon: Send + Sync {
     fn supports(&self, media: &db::Media) -> bool;
+    fn origin(&self) -> remux_sdks::remux::SegmentOrigin;
+    /// `releases`: the releases whose own markers count, `None` for every
+    /// release of the item.
     async fn segment_fetch(
         &self,
         media: &db::Media,
         ctx: &AppContext,
+        releases: Option<&[db::Media]>,
     ) -> Result<MediaSegments>;
 }
 
@@ -4929,13 +4933,17 @@ impl AddonService {
         Ok(())
     }
 
+    /// `media`'s segments by where they come from, the first source of each
+    /// type winning: the add-ons in the server's order, or, when `releases`
+    /// names the releases whose own chapters count, those chapters first.
     pub async fn fetch_segments(
         &self,
         media: &db::Media,
         ctx: &AppContext,
         background: bool,
-    ) -> MediaSegments {
-        let addons: Vec<(String, Arc<dyn SegmentAddon>)> = self
+        releases: Option<&[db::Media]>,
+    ) -> Vec<(remux_sdks::remux::SegmentOrigin, MediaSegments)> {
+        let mut addons: Vec<(String, Arc<dyn SegmentAddon>)> = self
             .inner
             .load()
             .iter()
@@ -4969,37 +4977,39 @@ impl AddonService {
             })
             .collect();
 
+        if releases.is_some() {
+            addons.sort_by_key(|(_, addon)| {
+                addon.origin() != remux_sdks::remux::SegmentOrigin::Chapters
+            });
+        }
         let addon_count = addons.len();
         let instant = Instant::now();
+        let mut found_by_origin = Vec::new();
         let mut merged = MediaSegments::default();
         for (name, addon) in addons {
             match addon
-                .segment_fetch(media, ctx)
+                .segment_fetch(media, ctx, releases)
                 .await
             {
-                Ok(segs) if !segs.is_empty() => merged.merge_from(segs),
+                Ok(segs) if !segs.is_empty() => {
+                    merged.merge_from(segs.clone());
+                    found_by_origin.push((addon.origin(), segs));
+                }
                 Ok(_) => {}
                 Err(e) => {
                     error!(addon = %name, item = %media.id, error = %e, "segment addon failed")
                 }
             }
         }
-        let found = [
-            &merged.intro,
-            &merged.outro,
-            &merged.recap,
-            &merged.preview,
-            &merged.commercial,
-        ]
-        .iter()
-        .filter(|s| s.is_some())
-        .count();
+        let found = merged
+            .to_pairs()
+            .len();
         if background {
             debug!(segments = found, addons = addon_count, elapsed = ?instant.elapsed(), "segments fetched");
         } else {
             info!(segments = found, addons = addon_count, elapsed = ?instant.elapsed(), "segments fetched");
         }
-        merged
+        found_by_origin
     }
 
     pub async fn lyric_fetch(

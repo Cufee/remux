@@ -5098,7 +5098,7 @@ fn warm_providers_cache(ctx: &crate::AppContext, media: &db::Media) {
             .await;
         let _ = ctx
             .addons
-            .fetch_segments(&media, &ctx, true)
+            .fetch_segments(&media, &ctx, true, None)
             .await;
     });
 }
@@ -5108,21 +5108,44 @@ fn warm_providers_cache(ctx: &crate::AppContext, media: &db::Media) {
 pub struct SegmentQuery {
     #[serde(rename = "includeSegmentTypes", default)]
     include_segment_types: Vec<remux_sdks::remux::MediaSegmentType>,
+    /// Remux extension: segments for the release this source plays, its own
+    /// chapters before IntroDB's, and no other release's chapters.
+    media_source_id: Option<Uuid>,
+    play_session_id: Option<String>,
 }
 
+/// One segment of each type, the first of `found` to have one winning, with
+/// where it came from. `release` is the requested source, set on chapters
+/// when they are that release's own.
 fn segments_to_dtos(
     item_id: Uuid,
     source_id: Uuid,
-    segs: &remux_sdks::remux::MediaSegments,
+    found: &[(
+        remux_sdks::remux::SegmentOrigin,
+        remux_sdks::remux::MediaSegments,
+    )],
     type_filter: Option<&[remux_sdks::remux::MediaSegmentType]>,
+    release: Option<Uuid>,
 ) -> Vec<remux_sdks::remux::MediaSegmentDto> {
-    use remux_sdks::remux::MediaSegmentDto;
-    use uuid::Uuid;
+    use remux_sdks::remux::{
+        MediaSegmentDto, MediaSegmentRemuxInfo, MediaSegmentType, SegmentOrigin,
+    };
 
-    segs.to_pairs()
-        .into_iter()
-        .filter(|(t, _)| type_filter.map_or(true, |f| f.contains(t)))
-        .map(|(t, seg)| {
+    let mut seen = Vec::new();
+    let mut dtos: Vec<MediaSegmentDto> = found
+        .iter()
+        .flat_map(|(origin, segs)| {
+            segs.to_pairs()
+                .into_iter()
+                .map(move |(t, seg)| (*origin, t, seg))
+        })
+        .filter(|(_, t, _)| type_filter.map_or(true, |f| f.contains(t)))
+        .filter(|(_, t, _)| {
+            let first = !seen.contains(t);
+            seen.push(*t);
+            first
+        })
+        .map(|(origin, t, seg)| {
             // Derive a stable UUID from (source_id, type discriminant).
             let mut bytes = [0u8; 16];
             let src = source_id.as_bytes();
@@ -5139,14 +5162,81 @@ fn segments_to_dtos(
                 r#type: t,
                 start_ticks: seg.start_ticks,
                 end_ticks: seg.end_ticks,
+                remux: Some(MediaSegmentRemuxInfo {
+                    origin: Some(origin),
+                    media_source_id: release
+                        .filter(|_| origin == SegmentOrigin::Chapters),
+                }),
             }
         })
+        .collect();
+    // Ties in the order Jellyfin's own list has always had them.
+    dtos.sort_by_key(|dto| {
+        (
+            dto.start_ticks,
+            MediaSegmentType::Intro as u8 - dto.r#type as u8,
+        )
+    });
+    dtos
+}
+
+/// The release a `MediaSourceId` plays when the item was requested as
+/// `requested`: the one PlaybackInfo selected for it (an auto-play answer
+/// names the item, a group its group, and a failed probe stands another
+/// release in), else the release the id names. Versions resolve as for
+/// PlaybackInfo. Empty when neither is known, so no other release's chapters
+/// stand in for it.
+async fn release_for_segments(
+    ctx: &crate::AppContext,
+    session: &auth::AuthSession,
+    requested: Uuid,
+    media_source_id: Uuid,
+    play_session_id: Option<&str>,
+) -> Vec<db::Media> {
+    let (item_id, source_id) = crate::services::StreamService::version_target(
+        ctx,
+        Some(crate::ids::UserId(
+            session
+                .user
+                .id,
+        )),
+        requested,
+        Some(media_source_id),
+    )
+    .await;
+    // A source that is not one of the title's names no release; the title's
+    // own selection must not answer for it.
+    let Some(source_id) = source_id else {
+        return Vec::new();
+    };
+    let Some(id) = crate::services::StreamService::selected_stream_id(
+        ctx,
+        Some(
+            &session
+                .device
+                .id,
+        ),
+        item_id,
+        Some(source_id),
+        play_session_id,
+    )
+    .or((source_id != item_id).then_some(source_id)) else {
+        return Vec::new();
+    };
+    db::Media::get_by_id(&ctx.db, &id)
+        .await
+        .ok()
+        .flatten()
+        .filter(|release| {
+            release.kind == db::MediaKind::Stream && release.parent_id == Some(item_id)
+        })
+        .into_iter()
         .collect()
 }
 
 #[get("/mediasegments/{id}")]
 pub async fn media_segments(
-    _session: auth::AuthSession,
+    session: auth::AuthSession,
     PlayableItemId { id, requested }: PlayableItemId,
     Query(q): Query<SegmentQuery>,
     State(state): State<crate::AppState>,
@@ -5180,12 +5270,33 @@ pub async fn media_segments(
         )
         .await;
 
-    let segs = state
+    let releases = match q.media_source_id {
+        Some(media_source_id) => Some(
+            release_for_segments(
+                &state.ctx,
+                &session,
+                requested,
+                media_source_id,
+                q.play_session_id
+                    .as_deref(),
+            )
+            .await,
+        ),
+        None => None,
+    };
+    let found = state
         .ctx
         .addons
-        .fetch_segments(&media, &state.ctx, false)
+        .fetch_segments(&media, &state.ctx, false, releases.as_deref())
         .await;
-    let dtos = segments_to_dtos(requested, requested, &segs, filter_ref);
+    let release = q
+        .media_source_id
+        .filter(|_| {
+            releases
+                .as_ref()
+                .is_some_and(|r| !r.is_empty())
+        });
+    let dtos = segments_to_dtos(requested, requested, &found, filter_ref, release);
 
     let count = dtos.len();
     Ok(Json(serde_json::json!({
@@ -5199,6 +5310,60 @@ pub async fn media_segments(
 mod tests {
     use crate::ids::{ItemId, StreamGroupId, UserId};
     use std::collections::HashMap;
+
+    /// A client auto-skips only what fits the release it plays, so each
+    /// segment must say where it came from: the release's own chapters win
+    /// over IntroDB, IntroDB fills the types the chapters lack, and only the
+    /// release's own chapters carry its source id.
+    #[test]
+    fn segments_say_where_they_come_from() {
+        use remux_sdks::remux::{
+            MediaSegmentType as T, MediaSegments, Segment, SegmentOrigin as O,
+        };
+        let seg = |start, end| {
+            Some(Segment {
+                start_ticks: start,
+                end_ticks: end,
+            })
+        };
+        let chapters = MediaSegments {
+            intro: seg(100, 200),
+            ..Default::default()
+        };
+        let introdb = MediaSegments {
+            intro: seg(150, 250),
+            outro: seg(900, 1000),
+            ..Default::default()
+        };
+        let item = uuid::Uuid::new_v4();
+        let source = uuid::Uuid::new_v4();
+        let found = [(O::Chapters, chapters), (O::Introdb, introdb)];
+        let dtos = super::segments_to_dtos(item, item, &found, None, Some(source));
+        let got: Vec<_> = dtos
+            .iter()
+            .map(|d| {
+                let remux = d
+                    .remux
+                    .as_ref()
+                    .unwrap();
+                (d.r#type, d.start_ticks, remux.origin, remux.media_source_id)
+            })
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                (T::Intro, 100, Some(O::Chapters), Some(source)),
+                (T::Outro, 900, Some(O::Introdb), None),
+            ]
+        );
+        let json = serde_json::to_value(&dtos[1]).unwrap();
+        assert_eq!(json["Remux"]["Origin"], "introdb");
+
+        let outros_only =
+            super::segments_to_dtos(item, item, &found, Some(&[T::Outro]), None);
+        assert_eq!(outros_only.len(), 1);
+        assert_eq!(outros_only[0].r#type, T::Outro);
+    }
 
     #[test]
     fn batch_delete_refuses_the_watchlist_playlist() {

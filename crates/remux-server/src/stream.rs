@@ -538,9 +538,23 @@ const LISTED_SIZE_PRECISION_DIVISOR: u64 = 200;
 /// half a step, which exceeds 1/200 below 1 GiB.
 const LISTED_SIZE_ROUNDING_FLOOR: u64 = (1 << 30) / 200;
 
+/// Below this many seeders, as the add-on counted them, a torrent's swarm is
+/// too thin to start playback in seconds. Live, releases with 10 and 19 never
+/// started while releases with hundreds were listed below them.
+const MIN_STREAMABLE_SEEDERS: i64 = 25;
+
 impl StreamInfo {
     pub fn is_p2p(&self) -> bool {
         matches!(self.descriptor, StreamDescriptor::Torrent { .. })
+    }
+
+    /// A torrent Remux fetches itself whose add-on counted fewer than
+    /// [`MIN_STREAMABLE_SEEDERS`]. An unknown count or a debrid link is not.
+    pub fn has_thin_swarm(&self) -> bool {
+        self.is_p2p()
+            && self
+                .seeders
+                .is_some_and(|seeders| seeders < MIN_STREAMABLE_SEEDERS)
     }
 
     /// True when the file is fetched as it is, with no service in between:

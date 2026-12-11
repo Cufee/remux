@@ -176,9 +176,22 @@ pub(crate) struct StreamService {
     group_pools: std::collections::HashMap<Uuid, Vec<db::Media>>,
 }
 
+/// What auto-play falls back to, best first: by resolution, then torrents by
+/// seeders, then by release quality. A torrent stands in only if its swarm
+/// can deliver, and by quality alone remux packs with a handful of seeders
+/// went ahead of encodes with hundreds and timed out.
 fn quality_ordered_probe_pool(streams: &[db::Media]) -> Vec<db::Media> {
     let mut pool = streams.to_vec();
-    pool.sort_by_cached_key(|stream| std::cmp::Reverse(stream.quality_weight()));
+    pool.sort_by_cached_key(|stream| {
+        let (resolution, quality) = stream.quality_weight();
+        let seeders = stream
+            .stream_info
+            .as_ref()
+            .filter(|si| si.is_p2p())
+            .and_then(|si| si.seeders)
+            .unwrap_or(0);
+        std::cmp::Reverse((resolution, seeders, quality))
+    });
     pool
 }
 
@@ -2873,6 +2886,46 @@ mod tests {
             "a ready release still beats the season's torrent"
         );
 
+        let swarm = |mut media: db::Media, seeders| {
+            let si = media
+                .stream_info
+                .as_mut()
+                .unwrap();
+            si.descriptor = crate::stream::StreamDescriptor::Torrent {
+                info_hash: si
+                    .torrent_info_hash
+                    .clone()
+                    .unwrap(),
+                file_hint: None,
+                file_idx: None,
+                trackers: vec![],
+            };
+            si.seeders = Some(seeders);
+            media
+        };
+        let thin = swarm(other.clone(), 10);
+        let healthy = swarm(pack.clone(), 462);
+        assert_eq!(
+            order(
+                vec![thin.clone(), healthy.clone()],
+                ranking,
+                Default::default()
+            )
+            .await,
+            vec![healthy.id, thin.id],
+            "a torrent with a thin swarm goes below one that can start"
+        );
+        assert_eq!(
+            order(
+                vec![thin.clone(), healthy.clone()],
+                quality,
+                Default::default()
+            )
+            .await,
+            vec![thin.id, healthy.id],
+            "quality mode ranks the source alone"
+        );
+
         let grouped = |mut media: db::Media, group: &str| {
             media
                 .stream_info
@@ -3005,6 +3058,37 @@ mod tests {
         assert_eq!(
             probe_ids,
             vec![original_ids[1], original_ids[2], original_ids[0]]
+        );
+
+        // Torrents of a resolution fall back best seeded first, a remux pack
+        // with a handful of seeders after an encode with hundreds.
+        let torrent = |filename: &str, seeders| {
+            let mut stream = quality_stream(filename);
+            let si = stream
+                .stream_info
+                .as_mut()
+                .unwrap();
+            si.descriptor = StreamDescriptor::Torrent {
+                info_hash: "0123456789abcdef0123456789abcdef01234567".to_string(),
+                file_hint: None,
+                file_idx: None,
+                trackers: vec![],
+            };
+            si.seeders = seeders;
+            stream
+        };
+        let torrents = vec![
+            torrent("Show.S01E08.1080p.BluRay.REMUX.mkv", Some(19)),
+            torrent("Show.S01E08.720p.BluRay.x264.mkv", Some(900)),
+            torrent("Show.S01E08.1080p.BluRay.x265-RARBG.mp4", Some(754)),
+        ];
+        let probe_ids: Vec<_> = quality_ordered_probe_pool(&torrents)
+            .iter()
+            .map(|stream| stream.id)
+            .collect();
+        assert_eq!(
+            probe_ids,
+            vec![torrents[2].id, torrents[0].id, torrents[1].id]
         );
     }
 

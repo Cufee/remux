@@ -2134,8 +2134,33 @@ fn stremio_stream_metadata(stream: &sdks::stremio::Stream) -> StremioStreamMetad
             }),
         seeders: stream
             .seeders
-            .or_else(|| torrent.and_then(|torrent| torrent.seeders)),
+            .or_else(|| torrent.and_then(|torrent| torrent.seeders))
+            .or_else(|| {
+                // Text only counts seeders on a torrent: a web link's
+                // description may use the same symbol for anything.
+                stream
+                    .is_torrent()
+                    .then(|| {
+                        [&stream.description, &stream.title]
+                            .into_iter()
+                            .flatten()
+                            .find_map(|text| seeders_in(text))
+                    })
+                    .flatten()
+            }),
     }
+}
+
+/// The seeder count Torrentio-style add-ons write into a stream's text as
+/// `👤 754`. A count written any other way (`1,234`, `1.2k`) reads as none.
+fn seeders_in(text: &str) -> Option<i64> {
+    static SEEDERS: std::sync::LazyLock<regex::Regex> =
+        std::sync::LazyLock::new(|| {
+            regex::Regex::new(r"👤\s*([0-9]+)(?:\s|$)").unwrap()
+        });
+    SEEDERS.captures(text)?[1]
+        .parse()
+        .ok()
 }
 
 fn rewrite_aio_url(url: &str, manifest_url: &StremioManifestUrl) -> String {
@@ -2884,6 +2909,32 @@ mod tests {
         );
         assert_eq!(metadata.seeders, Some(84));
         assert_eq!(metadata.file_idx, Some(7));
+    }
+
+    /// Torrentio has no seeders field; its count is in the legacy `title`.
+    #[test]
+    fn stremio_torrent_metadata_reads_seeders_from_torrentios_title() {
+        let stream: sdks::stremio::Stream = serde_json::from_value(serde_json::json!({
+            "name": "Torrentio\n1080p",
+            "title": "The.Wire.S01.1080p.BluRay.x265-RARBG\nThe.Wire.S01E08.1080p.BluRay.x265-RARBG.mp4\n👤 754 💾 894.8 MB ⚙️ RARBG",
+            "infoHash": "0123456789abcdef0123456789abcdef01234567",
+            "fileIdx": 7
+        }))
+        .unwrap();
+
+        assert_eq!(stremio_stream_metadata(&stream).seeders, Some(754));
+
+        // A title that isn't text leaves the rest of the response readable.
+        let response: sdks::stremio::StreamsResponse = serde_json::from_value(serde_json::json!({
+            "streams": [{ "infoHash": "0123456789abcdef0123456789abcdef01234567", "title": 7 }]
+        }))
+        .unwrap();
+        assert_eq!(
+            response
+                .streams
+                .len(),
+            1
+        );
     }
 
     #[tokio::test]

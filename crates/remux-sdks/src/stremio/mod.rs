@@ -1212,8 +1212,20 @@ pub struct Stream {
     pub parsed_file: Option<ParsedFile>,
     pub name: Option<String>,
     pub description: Option<String>,
+    /// The pre-`description` field, which Torrentio still sends: the release
+    /// name, then a line like `👤 754 💾 894.8 MB ⚙️ RARBG`. Anything but text
+    /// reads as absent rather than failing the add-on's whole response.
+    #[serde(default, deserialize_with = "text_or_none")]
+    pub title: Option<String>,
     pub behavior_hints: Option<BehaviorHints>,
     pub stream_data: Option<StreamData>,
+}
+
+fn text_or_none<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    Ok(match serde_json::Value::deserialize(d)? {
+        serde_json::Value::String(text) => Some(text),
+        _ => None,
+    })
 }
 
 #[skip_serializing_none]

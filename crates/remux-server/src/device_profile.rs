@@ -963,6 +963,9 @@ pub struct MediaSourceRank {
     /// Playing it needs a step the server or user turned off.
     forbidden: bool,
     four_k_fit: FourKFit,
+    /// A torrent too thinly seeded to start in seconds
+    /// (`StreamInfo::has_thin_swarm`).
+    thin_swarm: bool,
     cached: bool,
     /// A stream with no service behind it (`StreamInfo::is_direct`), such as
     /// a plain HTTP link. It plays at once, so it counts as ready like a
@@ -984,13 +987,17 @@ pub struct MediaSourceRank {
 
 /// Compared lexicographically. Best/Compatibility/AddonOrder put resolution
 /// fit ahead of cache availability and playback cost. Quality ignores
-/// resolution fit. AddonOrder fills only the first four fields and
+/// resolution fit. AddonOrder fills only the first five fields and
 /// `same_release`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub struct MediaSourceSortKey {
     /// Every mode puts a source that needs a turned-off step last.
     allowed: bool,
     resolution_fit: u8,
+    /// Not a torrent too thinly seeded to start in seconds. A 10-seeder 4K
+    /// upscale listed above a 462-seeder 1080p release never played.
+    /// Quality ranks the source alone and leaves it out.
+    swarm_can_start: bool,
     /// A confirmed cache hit, or a direct stream with no service behind it.
     ready: bool,
     plausibility_before_cost: u8,
@@ -1214,10 +1221,12 @@ impl MediaSourceRank {
             }
             _ => 0,
         };
+        let swarm_can_start = !self.thin_swarm || mode == SortMediaSourcesMode::Quality;
         if mode == SortMediaSourcesMode::AddonOrder {
             return MediaSourceSortKey {
                 allowed: !self.forbidden,
                 resolution_fit,
+                swarm_can_start,
                 ready: self.cached || self.direct,
                 plausibility_before_cost,
                 cost,
@@ -1227,6 +1236,7 @@ impl MediaSourceRank {
         MediaSourceSortKey {
             allowed: !self.forbidden,
             resolution_fit,
+            swarm_can_start,
             ready: self.cached || self.direct,
             plausibility_before_cost,
             cost,
@@ -1726,6 +1736,9 @@ impl MediaSourceCapabilityExt for MediaSourceInfo {
         MediaSourceRank {
             forbidden: false,
             four_k_fit: four_k_fit(self, profile, false),
+            thin_swarm: stream_info
+                .as_ref()
+                .is_some_and(crate::stream::StreamInfo::has_thin_swarm),
             cached: stream_info
                 .as_ref()
                 .and_then(|info| info.service_cached)

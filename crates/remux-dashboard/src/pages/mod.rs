@@ -23,16 +23,16 @@ fn stream_sorting_description(mode: SortMediaSourcesMode) -> &'static str {
             "MediaSources stay in probe/addon order — no capability-based sorting."
         }
         SortMediaSourcesMode::Best => {
-            "Among streams suited to the device, Direct Play and Direct Stream count equally, so quality picks the winner between them. A version that needs a re-encode ranks below both. Recommended for most setups."
+            "Among streams suited to the device, Direct Play and Direct Stream count equally, so quality picks the winner between them. A version that needs a re-encode ranks below both, and a torrent with too few seeders to start quickly ranks below the rest. Recommended for most setups."
         }
         SortMediaSourcesMode::Compatibility => {
-            "Among streams suited to the device, prefer Direct Play, then Direct Stream, then versions that need transcoding."
+            "Among streams suited to the device, prefer Direct Play, then Direct Stream, then versions that need transcoding. A torrent with too few seeders to start quickly ranks below the rest."
         }
         SortMediaSourcesMode::Quality => {
             "Best quality (resolution, HDR, bit depth, audio) always wins, even if it means transcoding."
         }
         SortMediaSourcesMode::AddonOrder => {
-            "Among streams suited to the device, prefer cached or direct ones that play without transcoding. Otherwise keep the addons' order."
+            "Among streams suited to the device, prefer cached or direct ones that play without transcoding. A torrent with too few seeders to start quickly ranks below the rest. Otherwise keep the addons' order."
         }
     }
 }

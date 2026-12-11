@@ -314,13 +314,25 @@ impl TorrentManager {
 
     /// Resolve a magnet URI (possibly with `&tr=`, `&file_idx=`, `&file=` params
     /// we encode) to a local `http://127.0.0.1:<port>/torrents/<id>/stream/<file_idx>` URL
-    pub async fn resolve_url(&self, magnet: &str) -> Result<String> {
-        let (torrent_id, file_idx, _) = self
+    /// and the length of that file.
+    pub async fn resolve_url(&self, magnet: &str) -> Result<(String, u64)> {
+        let (torrent_id, file_idx, handle) = self
             .resolve(magnet)
             .await?;
-        Ok(format!(
-            "http://127.0.0.1:{}/torrents/{}/stream/{}",
-            self.http_port, torrent_id, file_idx
+        let len = handle
+            .with_metadata(|metadata| {
+                metadata
+                    .file_infos
+                    .get(file_idx)
+                    .map(|file| file.len)
+            })?
+            .context("torrent has no such file")?;
+        Ok((
+            format!(
+                "http://127.0.0.1:{}/torrents/{}/stream/{}",
+                self.http_port, torrent_id, file_idx
+            ),
+            len,
         ))
     }
 
@@ -996,7 +1008,7 @@ mod tests {
 
         // With DHT off and no trackers, fetching the metadata from peers
         // would never finish.
-        let url = tokio::time::timeout(
+        let (url, _) = tokio::time::timeout(
             Duration::from_secs(5),
             manager.resolve_url(&format!("magnet:?xt=urn:btih:{hash}")),
         )

@@ -1178,17 +1178,21 @@ impl StreamSource for TorrentSource {
         let lease = torrent
             .acquire(&self.info_hash)
             .await;
-        let resolved = torrent
+        let (resolved, len) = torrent
             .resolve_url(&self.to_magnet())
             .await
             .context_bad_request("failed to resolve torrent")?;
+        let headers = match with_explicit_suffix_range(headers, len) {
+            Some(headers) => headers,
+            None => return Ok(range_not_satisfiable(len)),
+        };
 
         let response = HttpSource {
             url: resolved,
             request_headers: Default::default(),
             response_headers: Default::default(),
         }
-        .serve_inner(headers, true)
+        .serve_inner(&headers, true)
         .await?;
         let (parts, body) = response.into_parts();
         let stream = async_stream::stream! {
@@ -1252,6 +1256,42 @@ pub fn resolve_range(range: Option<&str>, total: u64) -> RangeRequest {
     RangeRequest::Partial(start, end.min(total - 1))
 }
 
+/// `headers` with a suffix range (`bytes=-N`, the last N bytes) written as
+/// the explicit range it means for a file of `len` bytes; `None` when it asks
+/// for nothing of it. librqbit reads only `bytes=N-`, and served a suffix
+/// range from byte 0, so `serve_inner` read the whole torrent before its
+/// first byte: Moonfin's player asks for the last 64 KiB as it opens a file.
+fn with_explicit_suffix_range(headers: &HeaderMap, len: u64) -> Option<HeaderMap> {
+    let range = headers
+        .get(http::header::RANGE)
+        .and_then(|value| {
+            value
+                .to_str()
+                .ok()
+        });
+    if !range.is_some_and(|range| {
+        range
+            .trim_start_matches("bytes=")
+            .trim_start()
+            .starts_with('-')
+    }) {
+        return Some(headers.clone());
+    }
+    match resolve_range(range, len) {
+        RangeRequest::Partial(start, end) => {
+            let mut headers = headers.clone();
+            headers.insert(
+                http::header::RANGE,
+                http::HeaderValue::from_str(&format!("bytes={start}-{end}"))
+                    .expect("digits are a valid header value"),
+            );
+            Some(headers)
+        }
+        RangeRequest::Full => Some(headers.clone()),
+        RangeRequest::Unsatisfiable => None,
+    }
+}
+
 pub fn range_not_satisfiable(total: u64) -> Response {
     Response::builder()
         .status(http::StatusCode::RANGE_NOT_SATISFIABLE)
@@ -1284,8 +1324,10 @@ mod tests {
     use super::{
         HttpSource, RangeRequest, STREAM_PROXY_CLIENT, StreamDescriptor, StreamInfo,
         TrackerUrl, is_tracker_url, mime_from_path, resolve_range,
+        with_explicit_suffix_range,
     };
     use axum::response::Response;
+    use http::HeaderMap;
     use std::path::Path;
 
     #[test]
@@ -1809,6 +1851,31 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(body.len(), 2048);
+    }
+
+    /// Moonfin asks for the last 64 KiB as it opens a file; a torrent served
+    /// that from byte 0 and read the whole file first.
+    #[test]
+    fn a_suffix_range_becomes_the_explicit_range_it_means() {
+        let range = |value: &str| {
+            let mut headers = HeaderMap::new();
+            headers.insert(
+                http::header::RANGE,
+                value
+                    .parse()
+                    .unwrap(),
+            );
+            with_explicit_suffix_range(&headers, 1000).map(|headers| {
+                headers[http::header::RANGE]
+                    .to_str()
+                    .unwrap()
+                    .to_string()
+            })
+        };
+        assert_eq!(range("bytes=-64").as_deref(), Some("bytes=936-999"));
+        assert_eq!(range("bytes=-5000").as_deref(), Some("bytes=0-999"));
+        assert_eq!(range("bytes=100-").as_deref(), Some("bytes=100-"));
+        assert_eq!(range("bytes=-0"), None);
     }
 
     #[test]

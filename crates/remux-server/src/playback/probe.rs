@@ -559,11 +559,17 @@ fn chapter_title_to_type(title: &str) -> Option<MediaSegmentType> {
         .as_str()
     {
         "intro" | "opening" | "op" | "opening credits" | "opening titles"
-        | "opening theme" | "title sequence" => Some(MediaSegmentType::Intro),
+        | "opening theme" | "title sequence" | "intro start" | "intro starting" => {
+            Some(MediaSegmentType::Intro)
+        }
         "recap" | "previously" => Some(MediaSegmentType::Recap),
         t if t.starts_with("previously on") => Some(MediaSegmentType::Recap),
+        // MAX releases mark where a segment starts: "Intro", "Intro End",
+        // "Credits Starting", then an "End Credits" chapter at the last frame.
         "outro" | "ending" | "ed" | "credits" | "end credits" | "ending credits"
-        | "closing credits" | "end titles" => Some(MediaSegmentType::Outro),
+        | "closing credits" | "end titles" | "credits starting" | "credits start" => {
+            Some(MediaSegmentType::Outro)
+        }
         "preview" | "next episode" | "next time" | "next episode preview" => {
             Some(MediaSegmentType::Preview)
         }
@@ -571,14 +577,31 @@ fn chapter_title_to_type(title: &str) -> Option<MediaSegmentType> {
     }
 }
 
-/// `segments` without what no release's chapters can mean: a commercial, or
-/// credits that start in the first half. Probes saved before the stricter
-/// title matching above still carry both.
+/// A chapter shorter than this marks a point, not a segment: The Pitt's
+/// "End Credits" is the file's last 25 ms.
+const MIN_CHAPTER_SEGMENT_TICKS: i64 = 10_000_000;
+
+/// `segments` without what no release's chapters can mean: a commercial,
+/// credits that start in the first half, or a segment under a second. Probes
+/// saved before the title matching above still carry them.
 pub(crate) fn plausible_chapter_segments(
     mut segments: MediaSegments,
     run_time_ticks: Option<i64>,
 ) -> MediaSegments {
     segments.commercial = None;
+    for segment in [
+        &mut segments.intro,
+        &mut segments.outro,
+        &mut segments.recap,
+        &mut segments.preview,
+    ] {
+        if segment
+            .as_ref()
+            .is_some_and(|s| s.end_ticks - s.start_ticks < MIN_CHAPTER_SEGMENT_TICKS)
+        {
+            *segment = None;
+        }
+    }
     if segments
         .outro
         .as_ref()
@@ -617,6 +640,9 @@ fn chapters_to_segments(chapters: &[FfprobeChapter]) -> MediaSegments {
         else {
             continue;
         };
+        if end - start < MIN_CHAPTER_SEGMENT_TICKS {
+            continue;
+        }
         let seg = Segment {
             start_ticks: start,
             end_ticks: end,
@@ -1387,7 +1413,8 @@ pub(crate) async fn resolve_stream_root(
 /// Cache-freshness rules for persisted probe data.
 pub(crate) trait ProbeDataExt {
     /// Whether this cache predates metadata required for H.264 device-profile
-    /// matching and should receive one local ffprobe refresh.
+    /// matching, or holds a chapter segment read from a point marker, and
+    /// should receive one local ffprobe refresh.
     fn needs_reprobe(&self) -> bool;
 }
 
@@ -1395,6 +1422,26 @@ impl ProbeDataExt for api::MediaSourceInfo {
     fn needs_reprobe(&self) -> bool {
         if self.is_filename_guess() {
             return false;
+        }
+        // d93a8acd served a MAX release's last-frame "End Credits" chapter as
+        // its credits and saved only the segments: read the chapters again.
+        if self
+            .segments
+            .as_ref()
+            .filter(|segments| segments.whole_titles)
+            .is_some_and(|segments| {
+                [
+                    &segments.intro,
+                    &segments.outro,
+                    &segments.recap,
+                    &segments.preview,
+                ]
+                .into_iter()
+                .flatten()
+                .any(|s| s.end_ticks - s.start_ticks < MIN_CHAPTER_SEGMENT_TICKS)
+            })
+        {
+            return true;
         }
         let Some(video) = self.video_stream() else {
             return false;
@@ -2125,6 +2172,7 @@ mod probe_tests {
             ("Chapter 02 - Opening", Some(T::Intro)),
             ("Previously on The Pitt", Some(T::Recap)),
             ("Preview", Some(T::Preview)),
+            ("Credits Starting", Some(T::Outro)),
             ("Credits and Forward", None),
             ("The Buzz Lightyear Commercial", None),
             ("Introducing Buzz", None),
@@ -2161,6 +2209,58 @@ mod probe_tests {
             plausible_chapter_segments(end_credits.clone(), runtime),
             end_credits
         );
+    }
+
+    /// The Pitt S01E03 (MAX WEB-DL) marks points: its credits start at
+    /// "Credits Starting", and "End Credits" is the last 25 ms. That tail was
+    /// served as the episode's credits.
+    #[test]
+    fn marker_chapters_give_the_credits_their_full_length() {
+        let chapter = |start: &str, end: &str, title: &str| FfprobeChapter {
+            start_time: start.into(),
+            end_time: end.into(),
+            tags: HashMap::from([("title".to_string(), title.to_string())]),
+        };
+        let segments = chapters_to_segments(&[
+            chapter("0.000000", "0.041000", "Start"),
+            chapter("0.041000", "9.802000", "Intro"),
+            chapter("9.802000", "2918.749000", "Intro End"),
+            chapter("2918.749000", "3008.839000", "Credits Starting"),
+            chapter("3008.839000", "3008.864000", "End Credits"),
+        ]);
+        let outro = segments
+            .outro
+            .clone()
+            .expect("credits");
+        assert_eq!(
+            (outro.start_ticks, outro.end_ticks),
+            (29_187_490_000, 30_088_390_000)
+        );
+
+        // What d93a8acd saved for it: the tail alone is no segment.
+        let saved = MediaSegments {
+            whole_titles: true,
+            outro: Some(Segment {
+                start_ticks: 30_088_390_000,
+                end_ticks: 30_088_640_000,
+            }),
+            ..Default::default()
+        };
+        assert_eq!(
+            plausible_chapter_segments(saved.clone(), Some(30_600_000_000)).outro,
+            None
+        );
+        // ...and the release reads its chapters again on its next play.
+        let cached = api::MediaSourceInfo {
+            segments: Some(saved),
+            ..Default::default()
+        };
+        assert!(cached.needs_reprobe());
+        let fixed = api::MediaSourceInfo {
+            segments: Some(segments),
+            ..Default::default()
+        };
+        assert!(!fixed.needs_reprobe());
     }
 
     #[test]

@@ -10156,6 +10156,20 @@ pub fn push_release_date_filter(
     }
 }
 
+/// Whether add-on search's `media` is known to be unreleased by `threshold`
+/// (see [`push_release_date_filter`]): its digital release, else its
+/// premiere, is later. Looser than the lists' rule, since a search result
+/// carries what its add-on knows before its details load: only a premiere
+/// (The Mandalorian and Grogu premiered in May with no digital date, and was
+/// out digitally in July), or no date at all (a Stremio result, a series
+/// without a first air date).
+pub fn known_unreleased(media: &Media, threshold: NaiveDateTime) -> bool {
+    media
+        .digital_released_at
+        .or(media.released_at)
+        .is_some_and(|released| released > threshold)
+}
+
 /// A season without a date of its own (TMDB's season list often has none,
 /// e.g. most of One Piece's) is shown once one of its episodes is released, as
 /// Jellyfin shows every season that isn't missing. Pushed as an alternative to
@@ -18996,6 +19010,34 @@ mod tests {
             assert!(not_upcoming.contains(&title.to_string()), "{title}");
         }
         assert!(!not_upcoming.contains(&"Digital next month".to_string()));
+    }
+
+    /// Add-on search listed The Batman: Part II (2028) and Avatar 4, but a
+    /// film that premiered months ago with no digital date in its search
+    /// result yet (The Mandalorian and Grogu) is out and stays, and so does a
+    /// result with no date at all.
+    #[test]
+    fn search_drops_only_titles_known_to_be_unreleased() {
+        let now = Utc::now().naive_utc();
+        let days = |n: i64| Some(now + Duration::days(n));
+        for (title, released, digital, unreleased) in [
+            ("The Batman: Part II", days(430), None, true),
+            ("Knightquest", days(2), days(2), true),
+            ("In theaters, digital next week", days(-20), days(7), true),
+            ("Undated", None, None, false),
+            ("The Mandalorian and Grogu", days(-206), None, false),
+            ("Out digitally", days(-60), days(-10), false),
+            ("Old film", days(-9000), None, false),
+        ] {
+            let media = Media {
+                title: title.to_string(),
+                kind: MediaKind::Movie,
+                released_at: released,
+                digital_released_at: digital,
+                ..Default::default()
+            };
+            assert_eq!(known_unreleased(&media, now), unreleased, "{title}");
+        }
     }
 
     /// An episode is upcoming when it is the first not-yet-aired one of a

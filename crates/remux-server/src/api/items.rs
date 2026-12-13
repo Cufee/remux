@@ -662,6 +662,9 @@ pub async fn get_items(
             }
 
             let search_start = std::time::Instant::now();
+            // Add-on search answers unreleased titles too (The Batman: Part
+            // II, Avatar 4), which lists hide and nothing can play yet.
+            let released_before = server_config.release_date_threshold();
 
             // Remote: all in parallel.
             let remote_futs: Vec<_> = remote_kinds
@@ -703,6 +706,14 @@ pub async fn get_items(
                         .with_titles(titles);
                         let items: Vec<_> = results
                             .into_iter()
+                            .filter(|m| {
+                                !matches!(
+                                    m.kind,
+                                    db::MediaKind::Movie | db::MediaKind::Series
+                                ) || released_before.is_none_or(|threshold| {
+                                    !db::known_unreleased(m, threshold)
+                                })
+                            })
                             .map(|m| {
                                 let server_title = m
                                     .title

@@ -1277,9 +1277,9 @@ impl PlaybackSessionManager {
         torrent: &Arc<crate::torrent::TorrentManager>,
         hash: &str,
     ) {
-        let lease = torrent
-            .acquire(hash)
-            .await;
+        let Ok(lease) = torrent.acquire(hash) else {
+            return;
+        };
         let _handoff = self
             .handoff
             .lock()

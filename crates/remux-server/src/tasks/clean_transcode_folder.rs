@@ -87,43 +87,17 @@ impl Task for CleanTranscodeFolderTask {
 
         progress.set(50.0);
 
-        // Collect torrent IDs currently being streamed by active sessions so we
-        // don't pull the rug out from under an in-progress playback.
-        let mut active_torrent_ids = HashSet::new();
-        for session in ctx
-            .sessions
-            .get_all()
-        {
-            if let Some(tc) = session.transcode {
-                let input_url = tc
-                    .read()
-                    .await
-                    .input_url
-                    .clone();
-                if let Some(id) =
-                    crate::torrent::TorrentManager::torrent_id_from_url(&input_url)
-                {
-                    active_torrent_ids.insert(id);
-                }
-            }
-        }
-
+        // Both playback sessions and in-flight response bodies own leases.
+        // Native ranges never have a second HTTP URL or files to unlink.
         let torrent = ctx
             .torrent
             .read()
             .await
             .clone();
-        let deleted = if let Some(mgr) = torrent {
-            mgr.delete_unused_with_files(&active_torrent_ids)
-                .await
-                .unwrap_or_else(|e| {
-                    warn!("failed to clean torrents: {e:#}");
-                    0
-                })
-        } else {
-            0
-        };
-        info!(deleted, "cleaned torrent sessions");
+        if let Some(manager) = torrent {
+            let deleted = manager.remove_unused();
+            info!(deleted, "cleaned torrent sessions");
+        }
 
         progress.set(100.0);
         Ok(LibraryChange::Unchanged)

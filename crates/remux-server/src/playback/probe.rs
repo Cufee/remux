@@ -13,6 +13,7 @@ use std::{
     collections::{HashMap, VecDeque},
     str::FromStr,
 };
+use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 use uuid::Uuid;
 
@@ -789,14 +790,16 @@ pub(crate) fn redact_urls_in(text: &str) -> String {
     out
 }
 
-/// Runs ffprobe to completion, killing the process once `deadline` passes so a
-/// hung source can't leave it running after the caller has given up.
+/// Kill and reap ffprobe when its deadline expires or another probe wins.
 fn run_ffprobe(
     args: &[String],
     deadline: Option<std::time::Instant>,
+    cancel: &CancellationToken,
 ) -> Result<std::process::Output> {
     use std::{io::Read, process::Stdio};
 
+    // A blocking task may still be queued when the cascade ends.
+    anyhow::ensure!(!cancel.is_cancelled(), "ffprobe cancelled");
     let mut child = std::process::Command::new(crate::tools::ffprobe())
         .args(args)
         .hide_console()
@@ -832,7 +835,9 @@ fn run_ffprobe(
         if let Some(status) = child.try_wait()? {
             break Some(status);
         }
-        if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+        if cancel.is_cancelled()
+            || deadline.is_some_and(|d| std::time::Instant::now() >= d)
+        {
             let _ = child.kill();
             let _ = child.wait();
             break None;
@@ -851,6 +856,7 @@ fn run_ffprobe(
             stdout,
             stderr,
         }),
+        None if cancel.is_cancelled() => Err(anyhow!("ffprobe cancelled")),
         None => Err(anyhow!("ffprobe timed out")),
     }
 }
@@ -869,11 +875,20 @@ pub fn probe_media_with(
     headers: Option<&str>,
     timeout: Option<std::time::Duration>,
 ) -> Result<(api::MediaSourceInfo, MediaSegments)> {
+    probe_media_cancellable(url, headers, timeout, &CancellationToken::new())
+}
+
+fn probe_media_cancellable(
+    url: &str,
+    headers: Option<&str>,
+    timeout: Option<std::time::Duration>,
+    cancel: &CancellationToken,
+) -> Result<(api::MediaSourceInfo, MediaSegments)> {
     let shown = redact_url(url);
     debug!(url = %shown, "probing media");
     let deadline = timeout.map(|t| std::time::Instant::now() + t);
 
-    let mut output = run_ffprobe(&ffprobe_args(url, false, headers), deadline)?;
+    let mut output = run_ffprobe(&ffprobe_args(url, false, headers), deadline, cancel)?;
 
     if !output
         .status
@@ -882,7 +897,7 @@ pub fn probe_media_with(
             &output.stderr,
         ))
     {
-        output = run_ffprobe(&ffprobe_args(url, true, headers), deadline)?;
+        output = run_ffprobe(&ffprobe_args(url, true, headers), deadline, cancel)?;
     }
 
     if !output
@@ -1533,6 +1548,29 @@ pub(crate) enum ProbeOutcome {
     Probed,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ProbeMode {
+    Foreground,
+    Prefetch,
+}
+
+impl ProbeMode {
+    fn headers(self, stream: &db::Media, url: &str, port: u16) -> Option<String> {
+        let descriptor = &stream
+            .stream_info
+            .as_ref()?
+            .descriptor;
+        // Mark only our signed torrent proxy URL, never an add-on's URL.
+        if self == Self::Prefetch
+            && matches!(descriptor, crate::stream::StreamDescriptor::Torrent { .. })
+            && url == descriptor.server_input(stream.id, port)
+        {
+            return Some("X-Remux-Prefetch: 1\r\n".into());
+        }
+        descriptor.request_headers_string()
+    }
+}
+
 /// How long a probe may run, by the kind of source it reads.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct ProbeTimeouts {
@@ -1642,6 +1680,7 @@ pub(crate) async fn probe_stream(
     stream: &db::Media,
     url_opt: Option<String>,
     skip_probe: bool,
+    mode: ProbeMode,
     timeouts: ProbeTimeouts,
     auto_next_stream: bool,
     max_retries: usize,
@@ -1715,9 +1754,15 @@ pub(crate) async fn probe_stream(
     if let Some(hit) = remembered_fallback(stream, &fallbacks, db, store).await {
         return Ok(hit);
     }
+    // Dropping a spawn_blocking handle does not stop its child process.
+    let cancel = CancellationToken::new();
+    let guard = cancel
+        .clone()
+        .drop_guard();
     let result = probe_with_fallback(
         stream.clone(),
         url_opt,
+        mode,
         timeouts,
         auto_next_stream,
         max_retries,
@@ -1727,10 +1772,11 @@ pub(crate) async fn probe_stream(
         db,
         Some(store),
         move |url, headers, timeout| {
-            probe_media_with(&url, headers.as_deref(), Some(timeout))
+            probe_media_cancellable(&url, headers.as_deref(), Some(timeout), &cancel)
         },
     )
     .await;
+    drop(guard);
 
     if let Ok((probed, effective)) = &result
         && effective
@@ -1888,6 +1934,7 @@ const P2P_PROBE_HEDGE: std::time::Duration = if cfg!(test) {
 async fn probe_with_fallback<F>(
     primary: db::Media,
     primary_url: Option<String>,
+    mode: ProbeMode,
     timeouts: ProbeTimeouts,
     auto_next_stream: bool,
     max_retries: usize,
@@ -1997,13 +2044,7 @@ where
             }
             // Headers belong to the stream being probed, not to the one that
             // started the cascade: a fallback candidate may need different ones.
-            let headers = stream
-                .stream_info
-                .as_ref()
-                .and_then(|si| {
-                    si.descriptor
-                        .request_headers_string()
-                });
+            let headers = mode.headers(&stream, &url, port);
             let f = probe_fn.clone();
             let url2 = url.clone();
             let timeout = std::time::Duration::from_secs(timeouts.of(&stream));
@@ -2125,8 +2166,7 @@ where
                         );
                     }
                 }
-                // Probes still running are dropped here; their ffprobe stops
-                // at its own deadline.
+                // Returning drops the cascade guard and stops losing probes.
                 return Ok((probed, stream));
             }
             Ok(Ok(Err(e))) => {
@@ -3029,6 +3069,7 @@ mod probe_tests {
         let result = probe_with_fallback(
             primary,
             Some("http://a.example.com".to_string()),
+            ProbeMode::Foreground,
             ProbeTimeouts { http: 10, p2p: 10 },
             false,
             0,
@@ -3069,6 +3110,7 @@ mod probe_tests {
         let result = probe_with_fallback(
             primary,
             Some("http://a.example.com".to_string()),
+            ProbeMode::Foreground,
             ProbeTimeouts { http: 10, p2p: 10 },
             false,
             0,
@@ -3095,6 +3137,112 @@ mod probe_tests {
     }
 
     #[tokio::test]
+    async fn only_internal_torrent_prefetches_receive_the_marker() {
+        let db = test_db().await;
+        let url = "http://a.example.com/video";
+        let primary = http_media(url);
+        let torrent = p2p_media();
+        let proxy = torrent
+            .stream_info
+            .as_ref()
+            .unwrap()
+            .descriptor
+            .server_input(torrent.id, 3000);
+        assert_eq!(ProbeMode::Foreground.headers(&torrent, &proxy, 3000), None);
+        assert_eq!(ProbeMode::Prefetch.headers(&torrent, url, 3000), None);
+        assert_eq!(ProbeMode::Prefetch.headers(&primary, url, 3000), None);
+        assert_eq!(
+            ProbeMode::Prefetch
+                .headers(&torrent, &proxy, 3000)
+                .as_deref(),
+            Some("X-Remux-Prefetch: 1\r\n")
+        );
+        let all = vec![primary.clone(), torrent];
+        probe_with_fallback(
+            primary,
+            Some(url.into()),
+            ProbeMode::Prefetch,
+            ProbeTimeouts { http: 10, p2p: 10 },
+            true,
+            1,
+            &all,
+            true,
+            3000,
+            &db,
+            None,
+            move |input, headers, _| {
+                if input == url {
+                    return Err(anyhow!("unavailable"));
+                }
+                assert_eq!(input, proxy);
+                assert_eq!(headers.as_deref(), Some("X-Remux-Prefetch: 1\r\n"));
+                video_probe()
+            },
+        )
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn dropping_probe_stream_closes_a_hung_ffprobe_connection() {
+        use std::time::Duration;
+        use tokio::io::AsyncReadExt;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .unwrap();
+        let url = format!(
+            "http://{}/video.mkv",
+            listener
+                .local_addr()
+                .unwrap()
+        );
+        let db = test_db().await;
+        let store = remux_utils::Store::new(16);
+        let primary = http_media(&url);
+        let mut probe = Box::pin(probe_stream(
+            &primary,
+            Some(url),
+            false,
+            ProbeMode::Foreground,
+            ProbeTimeouts { http: 10, p2p: 10 },
+            false,
+            0,
+            &[],
+            true,
+            3000,
+            &db,
+            &store,
+        ));
+        let mut socket = tokio::select! {
+            result = &mut probe => {
+                let err = result.err().expect("hung probe should not succeed");
+                if err.error().is_some_and(|source| source.chain().any(|cause| cause.to_string().contains("Failed to run ffprobe"))) {
+                    eprintln!("ffprobe unavailable, skipping");
+                    return;
+                }
+                panic!("probe ended before connecting: {err:?}");
+            }
+            accepted = listener.accept() => accepted.unwrap().0,
+        };
+        drop(probe);
+        let mut request = Vec::new();
+        let closed = tokio::time::timeout(
+            Duration::from_secs(3),
+            socket.read_to_end(&mut request),
+        )
+        .await
+        .expect("ffprobe kept the socket after cancellation");
+        if let Err(err) = closed {
+            assert!(matches!(
+                err.kind(),
+                std::io::ErrorKind::ConnectionReset
+                    | std::io::ErrorKind::ConnectionAborted
+            ));
+        }
+    }
+
+    #[tokio::test]
     async fn uncached_p2p_source_follows_the_normal_probe_flow() {
         let db = test_db().await;
         let primary = p2p_media();
@@ -3104,6 +3252,7 @@ mod probe_tests {
         let result = probe_with_fallback(
             primary,
             Some("http://127.0.0.1:3000/stream/torrent".to_string()),
+            ProbeMode::Foreground,
             ProbeTimeouts { http: 10, p2p: 10 },
             false,
             0,
@@ -3144,6 +3293,7 @@ mod probe_tests {
         let result = probe_with_fallback(
             slow,
             Some(slow_url.clone()),
+            ProbeMode::Foreground,
             ProbeTimeouts { http: 10, p2p: 10 },
             true,
             3,
@@ -3203,6 +3353,7 @@ mod probe_tests {
         let result = probe_with_fallback(
             hanging,
             Some("http://hanging.example.com".to_string()),
+            ProbeMode::Foreground,
             ProbeTimeouts { http: 10, p2p: 10 },
             true,
             3,
@@ -3272,6 +3423,7 @@ mod probe_tests {
         let result = probe_with_fallback(
             first,
             Some("http://first.example.com".to_string()),
+            ProbeMode::Foreground,
             ProbeTimeouts { http: 10, p2p: 10 },
             true,
             3,
@@ -3314,6 +3466,7 @@ mod probe_tests {
         let result = probe_with_fallback(
             primary,
             Some("http://dead.example.com".to_string()),
+            ProbeMode::Foreground,
             ProbeTimeouts { http: 10, p2p: 10 },
             true,
             1,
@@ -3344,6 +3497,7 @@ mod probe_tests {
         let result = probe_with_fallback(
             primary,
             Some("http://a.example.com".to_string()),
+            ProbeMode::Foreground,
             ProbeTimeouts { http: 10, p2p: 10 },
             true,
             5,
@@ -3371,6 +3525,7 @@ mod probe_tests {
         let result = probe_with_fallback(
             primary,
             Some("http://a.example.com".to_string()),
+            ProbeMode::Foreground,
             ProbeTimeouts { http: 10, p2p: 10 },
             true,
             5,
@@ -3412,6 +3567,7 @@ mod probe_tests {
         let result = probe_with_fallback(
             primary,
             Some("http://a.example.com".to_string()),
+            ProbeMode::Foreground,
             ProbeTimeouts { http: 10, p2p: 10 },
             true,
             5,
@@ -3453,6 +3609,7 @@ mod probe_tests {
         let (_, effective) = probe_with_fallback(
             trailer,
             Some("http://a.example.com".to_string()),
+            ProbeMode::Foreground,
             ProbeTimeouts { http: 10, p2p: 10 },
             true,
             5,
@@ -3476,6 +3633,7 @@ mod probe_tests {
         let result = probe_with_fallback(
             primary,
             None, // no URL — will be skipped without incrementing attempts
+            ProbeMode::Foreground,
             ProbeTimeouts { http: 10, p2p: 10 },
             false,
             0,
@@ -3504,6 +3662,7 @@ mod probe_tests {
         let result = probe_with_fallback(
             primary,
             Some("http://s0.example.com".to_string()),
+            ProbeMode::Foreground,
             ProbeTimeouts { http: 10, p2p: 10 },
             true,
             1, // max_retries=1, but restrict_resolution=false → cascade
@@ -3543,6 +3702,7 @@ mod probe_tests {
         let result = probe_with_fallback(
             primary,
             Some("http://a.example.com".into()),
+            ProbeMode::Foreground,
             ProbeTimeouts { http: 10, p2p: 10 },
             true,
             5,

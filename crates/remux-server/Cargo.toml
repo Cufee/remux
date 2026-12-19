@@ -129,7 +129,12 @@ quick-xml = { version = "0.37", features = ["encoding"] }
 unicode-normalization = "0.1"
 opendal = { version = "0.52", features = ["services-webdav", "services-fs"] }
 
-librqbit = { version = "9.1.0", default-features = false, features = ["rust-tls", "http-api", "tracing-subscriber-utils"] }
+seikai-stream = { git = "https://github.com/Cufee/seikai-stream", tag = "v0.2.0", features = ["tokio"] }
+# Peer discovery only. Playback, metadata and the verified cache belong to Seikai.
+librqbit-bencode = { version = "9.1.0", default-features = false }
+librqbit-core = { version = "9.1.0", default-features = false, features = ["sha1-ring"] }
+librqbit-dht = "9.1.0"
+librqbit-tracker-comms = "9.1.0"
 librqbit-dualstack-sockets = "0.7"
 regex = "1"
 handlebars = "6"
@@ -155,6 +160,7 @@ jemalloc = ["tikv-jemallocator", "tikv-jemalloc-ctl"]
 desktop = ["include_dir"]
 
 [dev-dependencies]
+sha1 = "0.10"
 axum-test = "18.7.0"
 criterion = { version = "0.5", features = ["html_reports"] }
 chrono = { version = "0.4", features = ["serde"] }

@@ -632,8 +632,7 @@ pub struct Config {
     pub host: std::net::IpAddr,
     #[serde(default = "default_port")]
     pub port: u16,
-    /// Explicit port for the internal torrent HTTP server.
-    /// When absent the OS picks a free ephemeral port.
+    /// Legacy configuration key. The native torrent reader needs no HTTP port.
     #[serde(default = "default_torrent_http_port_opt")]
     pub torrent_http_port: Option<u16>,
     /// Log queries that exceed this threshold in milliseconds. Defaults to 10 000 ms.
@@ -659,7 +658,7 @@ pub struct Config {
     /// tables and can corrupt fixture writes.
     #[serde(default)]
     pub disable_startup_tasks: bool,
-    /// TCP port range for librqbit peer connections.  Announced to trackers so
+    /// First TCP port to try for incoming torrent peers.  Announced to trackers so
     /// they return us in peer lists.  Defaults to 6881.  Does not need to be
     /// forwarded/open for outbound-only operation, but must be a real port
     /// (not 0) or many trackers will reject the announce.

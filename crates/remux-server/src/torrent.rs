@@ -1,22 +1,44 @@
-use std::{path::PathBuf, sync::Arc, time::Duration};
+//! Remux owns peer discovery and lifetime. Each active hash has one native
+//! verification cache, even when multiple files or viewers are being served.
+mod discovery;
+mod limits;
+#[cfg(test)]
+mod peer_tests;
+mod trackers;
 
-use anyhow::{Context, Result};
-use librqbit::{
-    AddTorrent, AddTorrentOptions, AddTorrentResponse, ConnectionOptions,
-    DhtSessionConfig, ListenerOptions, ManagedTorrent, PeerConnectionOptions, Session,
-    SessionOptions, SessionPersistenceConfig, TorrentStatsState,
-    api::{Api, TorrentIdOrHash},
-    dht::DhtPersistenceConfig,
-    http_api::HttpApi,
+use std::{
+    collections::HashMap,
+    net::IpAddr,
+    path::PathBuf,
+    pin::Pin,
+    sync::{Arc, Mutex, Weak},
+    task::{Context as TaskContext, Poll, ready},
+    time::Duration,
 };
-use librqbit_dualstack_sockets::{BindOpts, TcpListener};
-use tracing::{debug, info, warn};
 
-#[derive(Clone, Debug)]
-struct TorrentFile {
-    name: String,
-    length: u64,
-}
+use anyhow::{Context, Result, ensure};
+use librqbit_core::hash_id::Id20;
+use seikai_stream::{File as TorrentFile, Metadata, Policy, Priority, Swarm};
+use tokio::{
+    io::{AsyncRead, ReadBuf},
+    sync::watch,
+    task::JoinHandle,
+    time::{Instant, Sleep},
+};
+use tokio_util::sync::CancellationToken;
+use tracing::{debug, info};
+
+use crate::stream::TorrentSource;
+use discovery::{Discovery, PeerPool};
+use limits::Limits;
+
+// A 32 MiB piece must fit even when a different range is being served.
+// Keep the aggregate bounded, including probes, warmers and reconnects.
+const CACHE_BYTES: usize = 48 << 20;
+const MAX_SWARMS: usize = 8;
+const MAX_WARM: usize = 4;
+const RECONNECT_GRACE: Duration = Duration::from_secs(30);
+const METADATA_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct SidecarSubtitleFile {
@@ -27,624 +49,670 @@ struct SidecarSubtitleFile {
     is_hearing_impaired: bool,
 }
 
-pub struct TorrentManager {
-    session: Arc<Session>,
-    http_port: u16,
-    leases: tokio::sync::Mutex<
-        std::collections::HashMap<String, std::sync::Weak<TorrentLease>>,
-    >,
-    /// Files kept warm by `warm`, by magnet (which names the file), with
-    /// when each started, whether it warms a resume point, and the task
-    /// holding its streams.
-    warm: std::sync::Mutex<
-        std::collections::HashMap<
-            String,
-            (tokio::time::Instant, bool, tokio::task::JoinHandle<()>),
-        >,
-    >,
+struct Active {
+    swarm: Arc<Swarm>,
+    peers: PeerPool,
+    metadata: watch::Receiver<Option<Arc<Metadata>>>,
 }
 
-/// Shared by playback sessions and response bodies using this exact torrent.
+impl Active {
+    fn new(hash: Id20, discovery: &Discovery) -> Result<Self> {
+        let swarm = Arc::new(Swarm::open(
+            &[],
+            Some(hash.0),
+            CACHE_BYTES,
+            Policy::AttachedOnly,
+        )?);
+
+        // Swarm::wait blocks on a condition variable. One wait per swarm
+        // outlives cancelled probes, and stop() wakes it immediately.
+        let (tx, metadata) = watch::channel(None);
+        let peers = discovery.start(hash, &swarm, metadata.clone())?;
+        let worker = swarm.clone();
+        tokio::task::spawn_blocking(move || {
+            let started = Instant::now();
+            loop {
+                match worker.wait(METADATA_TIMEOUT) {
+                    Ok(meta) => {
+                        debug!(
+                            elapsed_ms = started
+                                .elapsed()
+                                .as_millis(),
+                            files = meta
+                                .files
+                                .len(),
+                            peers = worker
+                                .stats()
+                                .peers,
+                            "torrent metadata ready"
+                        );
+                        let _ = tx.send(Some(meta));
+                        break;
+                    }
+                    Err(error)
+                        if error.kind() == std::io::ErrorKind::TimedOut
+                            && !tx.is_closed() => {}
+                    Err(error) if error.kind() == std::io::ErrorKind::NotConnected => {
+                        std::thread::sleep(Duration::from_millis(10))
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        Ok(Self {
+            swarm,
+            peers,
+            metadata,
+        })
+    }
+}
+
+impl Drop for Active {
+    fn drop(&mut self) {
+        self.peers
+            .stop();
+        self.swarm
+            .stop();
+    }
+}
+
+#[derive(Default)]
+struct Slot {
+    lease: Weak<TorrentLease>,
+    warmer: Weak<TorrentLease>,
+    warmed_at: Option<Instant>,
+    active: Option<Active>,
+    idle_since: Option<Instant>,
+}
+
+impl Slot {
+    fn held(&self) -> bool {
+        self.lease
+            .strong_count()
+            != 0
+            || self
+                .warmer
+                .strong_count()
+                != 0
+    }
+
+    fn eviction_order(&self, background: bool) -> Option<(u8, Instant)> {
+        if self
+            .active
+            .is_none()
+            || self
+                .lease
+                .strong_count()
+                != 0
+        {
+            return None;
+        }
+        if let Some(at) = self.idle_since {
+            return Some((0, at));
+        }
+        if background {
+            return None;
+        }
+        self.warmed_at
+            .map(|at| (1, at))
+    }
+}
+
+type Slots = Arc<Mutex<HashMap<Id20, Slot>>>;
+
+struct Warmer {
+    started: Instant,
+    resumes: bool,
+    task: JoinHandle<()>,
+}
+
+impl Drop for Warmer {
+    fn drop(&mut self) {
+        self.task
+            .abort();
+    }
+}
+
+pub struct TorrentManager {
+    discovery: Discovery,
+    slots: Slots,
+    warm: Mutex<HashMap<TorrentSource, Warmer>>,
+    cancel: CancellationToken,
+    listener: Mutex<Option<JoinHandle<()>>>,
+}
+
+/// All viewers and response bodies share a foreground lease. A separate
+/// warm-only lease can yield its cache when a new viewer needs the space.
 pub struct TorrentLease {
-    manager: Arc<TorrentManager>,
-    hash: String,
+    slots: Weak<Mutex<HashMap<Id20, Slot>>>,
+    hash: Id20,
+    background: bool,
 }
 
 impl Drop for TorrentLease {
     fn drop(&mut self) {
-        let manager = self
-            .manager
+        let Some(slots) = self
+            .slots
+            .upgrade()
+        else {
+            return;
+        };
+        let mut slots = slots
+            .lock()
+            .unwrap();
+        let Some(slot) = slots.get_mut(&self.hash) else {
+            return;
+        };
+        let weak = if self.background {
+            &slot.warmer
+        } else {
+            &slot.lease
+        };
+        if weak.as_ptr() != std::ptr::from_ref(self) || slot.held() {
+            return;
+        }
+        if slot
+            .active
+            .is_none()
+        {
+            slots.remove(&self.hash);
+            return;
+        }
+        let now = Instant::now();
+        slot.idle_since = Some(now);
+        let slots = self
+            .slots
             .clone();
-        let hash = self
-            .hash
-            .clone();
+        let hash = self.hash;
         if let Ok(runtime) = tokio::runtime::Handle::try_current() {
             runtime.spawn(async move {
-                // Allow a seek/reconnect or the next episode to acquire the
-                // same torrent before releasing its peers and downloaded data.
-                tokio::time::sleep(Duration::from_secs(30)).await;
-                if let Err(error) = manager
-                    .delete_if_unused(&hash)
-                    .await
+                tokio::time::sleep_until(now + RECONNECT_GRACE).await;
+                let Some(slots) = slots.upgrade() else { return };
+                let mut guard = slots
+                    .lock()
+                    .unwrap();
+                // A subsequent playback has its own full grace period.
+                if guard
+                    .get(&hash)
+                    .is_some_and(|slot| slot.idle_since == Some(now))
                 {
-                    warn!(%hash, "failed to release torrent: {error:#}");
+                    let retired = guard.remove(&hash);
+                    drop(guard);
+                    drop(retired);
                 }
             });
         }
     }
 }
 
+pub(crate) struct TorrentFileStream {
+    lease: Arc<TorrentLease>,
+    swarm: Arc<Swarm>,
+    index: usize,
+    pub(crate) name: String,
+    pub(crate) length: u64,
+}
+
+// Reconfiguring peer bandwidth briefly takes the socket set offline. A
+// transient NotConnected must not terminate ReaderStream or lose the cursor.
+// Both consumers bound their waiting time. Shutdown is still a terminal error.
+pub(crate) struct TorrentReader {
+    range: seikai_stream::Range,
+    retry: Option<Pin<Box<Sleep>>>,
+}
+
+impl AsyncRead for TorrentReader {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        loop {
+            if let Some(delay) = &mut self.retry {
+                ready!(
+                    delay
+                        .as_mut()
+                        .poll(cx)
+                );
+                self.retry = None;
+            }
+            match Pin::new(&mut self.range).poll_read(cx, buf) {
+                Poll::Ready(Err(error))
+                    if error.kind() == std::io::ErrorKind::NotConnected =>
+                {
+                    self.retry =
+                        Some(Box::pin(tokio::time::sleep(Duration::from_millis(10))));
+                }
+                result => return result,
+            }
+        }
+    }
+}
+
+impl TorrentFileStream {
+    fn range(
+        &self,
+        offset: u64,
+        length: u64,
+        priority: Priority,
+    ) -> std::io::Result<TorrentReader> {
+        let range = self
+            .swarm
+            .request(self.index, offset, length, priority)?;
+        Ok(TorrentReader { range, retry: None })
+    }
+
+    pub(crate) fn reader(
+        &self,
+        offset: u64,
+        length: u64,
+    ) -> std::io::Result<TorrentReader> {
+        let priority = if self
+            .lease
+            .background
+        {
+            Priority::Warm
+        } else {
+            Priority::Play
+        };
+        self.range(offset, length, priority)
+    }
+
+    pub(crate) fn accepted_bytes(&self) -> u64 {
+        self.swarm
+            .stats()
+            .accepted_bytes
+    }
+
+    async fn warm(&self, resume: Option<f64>) -> Result<()> {
+        let reads = warm_windows(self.length, resume)
+            .into_iter()
+            .map(|(offset, length)| async move {
+                let mut reader = self.range(offset, length, Priority::Warm)?;
+                tokio::io::copy(&mut reader, &mut tokio::io::sink()).await
+            });
+        futures::future::try_join_all(reads).await?;
+        Ok(())
+    }
+}
+
+fn warm_windows(length: u64, resume: Option<f64>) -> Vec<(u64, u64)> {
+    const HEADER: u64 = 128 << 10;
+    const TAIL: u64 = 64 << 10;
+    let mut windows = Vec::new();
+    let head = length.min(HEADER);
+    if head != 0 {
+        windows.push((0, head));
+    }
+    let tail = length
+        .saturating_sub(TAIL)
+        .max(head);
+    if tail < length {
+        windows.push((tail, length - tail));
+    }
+    if let Some(fraction) = resume.filter(|v| (0.0..1.0).contains(v)) {
+        let offset = (fraction * length as f64) as u64;
+        let start = offset.max(head);
+        let end = offset
+            .saturating_add(HEADER)
+            .min(tail);
+        if start < end {
+            windows.push((start, end - start));
+        }
+    }
+    windows
+}
+
+fn parse_hash(raw: &str) -> Result<Id20> {
+    let hash = raw
+        .to_ascii_uppercase()
+        .parse::<Id20>()
+        .map_err(|_| anyhow::anyhow!("invalid torrent info hash"))?;
+    ensure!(hash.0 != [0; 20], "invalid torrent info hash");
+    Ok(hash)
+}
+
 impl TorrentManager {
-    pub async fn new(
-        data_dir: PathBuf,
+    async fn new(
         cache_dir: PathBuf,
-        http_port: Option<u16>,
         disable_dht: bool,
         peer_port: Option<u16>,
     ) -> Result<Self> {
-        let session =
-            Self::start_session(data_dir, cache_dir, disable_dht, peer_port).await?;
-
-        // None → let the OS pick a free ephemeral port.
-        let bind_port = http_port.unwrap_or(0);
-        let listener = TcpListener::bind_tcp(
-            ([127, 0, 0, 1], bind_port).into(),
-            BindOpts {
-                request_dualstack: false,
-                ..Default::default()
-            },
-        )?;
-
-        let bound_port = listener
-            .bind_addr()
-            .port();
-
-        let api = Api::new(session.clone(), None, None);
-        let http_api = HttpApi::new(api, None);
-        tokio::spawn(http_api.make_http_api_and_run(listener, None));
-
-        debug!(port = bound_port, "torrent HTTP server listening");
-        let manager = Self {
-            session,
-            http_port: bound_port,
-            leases: Default::default(),
-            warm: Default::default(),
-        };
-        // Session persistence brings back the torrents that were still
-        // managed at shutdown. Nothing holds a lease on them, so they would
-        // keep their peers and downloads running against new streams until
-        // the daily cleanup task.
-        match manager
-            .delete_unused_with_files(&Default::default())
-            .await
-        {
-            Ok(0) => {}
-            Ok(count) => info!(count, "deleted torrents restored from the last run"),
-            Err(error) => warn!("failed to delete restored torrents: {error:#}"),
-        }
-        Ok(manager)
-    }
-
-    /// librqbit 9 listens on exactly one port, where 8 walked a range. Keep the
-    /// range so a taken port (another instance, parallel tests) moves on to
-    /// the next one instead of failing the whole session.
-    async fn start_session(
-        data_dir: PathBuf,
-        cache_dir: PathBuf,
-        disable_dht: bool,
-        peer_port: Option<u16>,
-    ) -> Result<Arc<Session>> {
-        const PEER_PORT_SPAN: u16 = 10;
-        let attempts = peer_port.map_or(1, |_| PEER_PORT_SPAN);
-        let mut last_error = None;
-        for offset in 0..attempts {
-            let options = SessionOptions {
-                dht: (!disable_dht).then(|| DhtSessionConfig {
-                    persistence: Some(DhtPersistenceConfig {
-                        config_filename: Some(cache_dir.join("dht.json")),
-                        ..Default::default()
-                    }),
-                    ..Default::default()
-                }),
-                listen: peer_port.map(|port| ListenerOptions {
-                    listen_addr: (
-                        std::net::Ipv6Addr::UNSPECIFIED,
-                        port.saturating_add(offset),
-                    )
-                        .into(),
-                    ..Default::default()
-                }),
-                persistence: Some(SessionPersistenceConfig::Json {
-                    folder: Some(cache_dir.join("rqbit")),
-                }),
-                // Every open FileStream holds one of these permits until it
-                // closes, and piece writes need one too. librqbit's default of
-                // 8 runs out with a few hedged probes, a player and the warm
-                // streams of `warm`, and then downloads stall.
-                runtime_worker_threads: Some(64),
-                // Each torrent's peer slots cover connection attempts as well
-                // as live peers. Behind the VPN most addresses a swarm hands
-                // out never answer, and with librqbit's default of 128 the
-                // attempts held every slot: a 1611-peer swarm sat at 9 live,
-                // 119 connecting and 1310 queued.
-                peer_limit: Some(400),
-                connect: Some(ConnectionOptions {
-                    // A peer that has not answered in 3 s rarely does. The
-                    // default of 10 s holds a connection slot that long for
-                    // each dead address the DHT and trackers hand out.
-                    peer_opts: Some(PeerConnectionOptions {
-                        connect_timeout: Some(Duration::from_secs(3)),
-                        ..Default::default()
-                    }),
-                    ..Default::default()
-                }),
-                ..Default::default()
-            };
-            match Session::new_with_opts(data_dir.clone(), options).await {
-                Ok(session) => return Ok(session),
-                Err(error) => {
-                    debug!(offset, "torrent session failed to start: {error:#}");
-                    last_error = Some(error);
-                }
-            }
-        }
-        Err(last_error.expect("at least one attempt"))
-    }
-
-    pub async fn acquire(self: &Arc<Self>, hash: &str) -> Arc<TorrentLease> {
-        // Magnet hashes may be hex or base32; librqbit lists them as hex.
-        let hash = librqbit::Magnet::parse(&format!("magnet:?xt=urn:btih:{hash}"))
-            .ok()
-            .and_then(|magnet| magnet.as_id20())
-            .map(|id| id.as_string())
-            .unwrap_or_else(|| hash.to_ascii_lowercase());
-        let mut leases = self
-            .leases
-            .lock()
-            .await;
-        if let Some(lease) = leases
-            .get(&hash)
-            .and_then(std::sync::Weak::upgrade)
-        {
-            return lease;
-        }
-        let lease = Arc::new(TorrentLease {
-            manager: self.clone(),
-            hash: hash.clone(),
-        });
-        leases.insert(hash, Arc::downgrade(&lease));
-        lease
-    }
-
-    async fn delete_if_unused(&self, hash: &str) -> Result<()> {
-        // Acquisition and deletion share the lock, so a new reader cannot
-        // acquire a torrent between the last-user check and deletion.
-        let mut leases = self
-            .leases
-            .lock()
-            .await;
-        if leases
-            .get(hash)
-            .is_none_or(|lease| lease.strong_count() != 0)
-        {
-            return Ok(());
-        }
-        let api = Api::new(
-            self.session
-                .clone(),
-            None,
-            None,
+        let slots = Slots::default();
+        let cancel = CancellationToken::new();
+        let guard = cancel
+            .clone()
+            .drop_guard();
+        let (discovery, listener) =
+            Discovery::new(cache_dir, disable_dht, peer_port, &cancel, &slots).await?;
+        guard.disarm();
+        info!(
+            peer_port = discovery.port,
+            dht = !disable_dht,
+            max_swarms = MAX_SWARMS,
+            "Seikai torrent streaming ready"
         );
-        if let Some(id) = api
-            .api_torrent_list()
-            .torrents
-            .into_iter()
-            .find(|torrent| {
-                torrent
-                    .info_hash
-                    .eq_ignore_ascii_case(hash)
-            })
-            .and_then(|torrent| torrent.id)
-        {
-            api.api_torrent_action_delete(TorrentIdOrHash::Id(id))
-                .await?;
-        }
-        leases.remove(hash);
-        Ok(())
+        Ok(Self {
+            discovery,
+            slots,
+            warm: Mutex::default(),
+            cancel,
+            listener: Mutex::new(Some(listener)),
+        })
     }
 
     pub async fn from_config(config: &crate::Config) -> Result<Self> {
-        let data_dir = config
-            .torrent_data_dir
-            .as_deref()
-            .ok_or_else(|| anyhow::anyhow!("Config::resolve() must be called before TorrentManager::from_config"))?;
         Self::new(
-            std::path::PathBuf::from(data_dir),
             config
                 .data_dir
                 .join("cache"),
-            config.torrent_http_port,
             config.disable_dht,
             config.torrent_peer_port,
         )
         .await
     }
 
-    fn managed_torrent_files(&self, info_hash: &str) -> Option<Vec<TorrentFile>> {
-        let api = Api::new(
-            self.session
-                .clone(),
-            None,
-            None,
-        );
-        let torrent_id = api
-            .api_torrent_list()
-            .torrents
-            .into_iter()
-            .find(|torrent| {
-                torrent
-                    .info_hash
-                    .eq_ignore_ascii_case(info_hash)
-            })?
-            .id?;
-        api.api_torrent_details(TorrentIdOrHash::Id(torrent_id))
-            .ok()?
-            .files
-            .map(|files| {
-                files
-                    .into_iter()
-                    .map(|file| TorrentFile {
-                        name: file.name,
-                        length: file.length,
-                    })
-                    .collect()
-            })
+    pub fn acquire(&self, raw: &str) -> Result<Arc<TorrentLease>> {
+        self.acquire_for(raw, false)
     }
 
-    /// Gracefully shut down the librqbit session, releasing all sockets
-    /// (including the DHT UDP socket). Call this before dropping the manager
-    /// to avoid "address already in use" errors on restart.
-    pub async fn shutdown(&self) {
-        for (_, (_, _, task)) in self
-            .warm
+    fn acquire_for(&self, raw: &str, background: bool) -> Result<Arc<TorrentLease>> {
+        let hash = parse_hash(raw)?;
+        let mut slots = self
+            .slots
             .lock()
-            .unwrap()
-            .drain()
-        {
-            task.abort();
+            .unwrap();
+        ensure!(
+            !self
+                .cancel
+                .is_cancelled(),
+            "P2P is disabled"
+        );
+        let slot = slots
+            .entry(hash)
+            .or_default();
+        let current = if background {
+            slot.warmed_at = Some(Instant::now());
+            &mut slot.warmer
+        } else {
+            &mut slot.lease
+        };
+        if let Some(lease) = current.upgrade() {
+            return Ok(lease);
         }
-        self.session
-            .stop()
-            .await;
+        let lease = Arc::new(TorrentLease {
+            slots: Arc::downgrade(&self.slots),
+            hash,
+            background,
+        });
+        *current = Arc::downgrade(&lease);
+        slot.idle_since = None;
+        Ok(lease)
     }
 
-    /// Resolve a magnet URI (possibly with `&tr=`, `&file_idx=`, `&file=` params
-    /// we encode) to a local `http://127.0.0.1:<port>/torrents/<id>/stream/<file_idx>` URL
-    /// and the length of that file.
-    pub async fn resolve_url(&self, magnet: &str) -> Result<(String, u64)> {
-        let (torrent_id, file_idx, handle) = self
-            .resolve(magnet)
-            .await?;
-        let len = handle
-            .with_metadata(|metadata| {
-                metadata
-                    .file_infos
-                    .get(file_idx)
-                    .map(|file| file.len)
-            })?
-            .context("torrent has no such file")?;
+    fn open(
+        &self,
+        lease: &TorrentLease,
+        source: &TorrentSource,
+    ) -> Result<(Arc<Swarm>, watch::Receiver<Option<Arc<Metadata>>>)> {
+        let hash = lease.hash;
+        let mut slots = self
+            .slots
+            .lock()
+            .unwrap();
+        ensure!(
+            !self
+                .cancel
+                .is_cancelled(),
+            "P2P is disabled"
+        );
+        if slots
+            .get(&hash)
+            .is_none_or(|slot| {
+                slot.active
+                    .is_none()
+            })
+        {
+            if slots
+                .values()
+                .filter(|slot| {
+                    slot.active
+                        .is_some()
+                })
+                .count()
+                >= MAX_SWARMS
+            {
+                // Prefer idle caches, then warm-only slots. Never evict
+                // a foreground request or a live playback session.
+                let victim = slots
+                    .iter()
+                    .filter_map(|(key, slot)| {
+                        Some((*key, slot.eviction_order(lease.background)?))
+                    })
+                    .min_by_key(|(_, time)| *time)
+                    .context("all torrent playback slots are busy")?
+                    .0;
+                slots.remove(&victim);
+            }
+            let slot = slots
+                .get_mut(&hash)
+                .context("torrent lease expired")?;
+            slot.active = Some(Active::new(hash, &self.discovery)?);
+        }
+        let active = slots
+            .get_mut(&hash)
+            .and_then(|slot| {
+                slot.active
+                    .as_mut()
+            })
+            .context("torrent not active")?;
+        active
+            .peers
+            .add_trackers(&source.trackers);
         Ok((
-            format!(
-                "http://127.0.0.1:{}/torrents/{}/stream/{}",
-                self.http_port, torrent_id, file_idx
-            ),
-            len,
+            active
+                .swarm
+                .clone(),
+            active
+                .metadata
+                .clone(),
         ))
     }
 
-    /// Start fetching what a player reads first of `magnet`'s file and keep
-    /// the swarm connected for `hold`: the first 32 MiB, the end (where an
-    /// MKV keeps its cue index), and the stretch at `resume` (a fraction of
-    /// the file) when playback resumes there. librqbit fetches the 32 MiB
-    /// after every open stream's position before anything else, and keeps a
-    /// torrent's peers only while one of its streams is open, so a player
-    /// that opens the file after an item page or PlaybackInfo finds those
-    /// pieces on disk instead of waiting for peers and whole pieces.
-    ///
-    /// Warming a file already warm starts it over with this call's `resume`
-    /// and `hold`, except that a warm without `resume` leaves one with it.
-    /// At most `MAX_WARM` files are warm at once; a new one replaces the one
-    /// warmed longest ago. Runs in the background.
+    pub(crate) async fn resolve(
+        &self,
+        source: &TorrentSource,
+        background: bool,
+    ) -> Result<TorrentFileStream> {
+        let lease = self.acquire_for(&source.info_hash, background)?;
+        let (swarm, mut metadata) = self.open(&lease, source)?;
+        let ready =
+            tokio::time::timeout(METADATA_TIMEOUT, metadata.wait_for(Option::is_some))
+                .await
+                .context("timed out waiting for torrent metadata")?
+                .context("torrent stopped before metadata arrived")?;
+        let files = &ready
+            .as_ref()
+            .expect("waited for metadata")
+            .files;
+        let index = select_file_index(
+            files,
+            source.file_idx,
+            source
+                .file_hint
+                .as_deref(),
+        )?;
+        let file = &files[index];
+        Ok(TorrentFileStream {
+            lease,
+            swarm,
+            index,
+            name: file
+                .name
+                .clone(),
+            length: file.length,
+        })
+    }
+
+    fn managed_metadata(&self, raw: &str) -> Option<Arc<Metadata>> {
+        let hash = parse_hash(raw).ok()?;
+        let slots = self
+            .slots
+            .lock()
+            .unwrap();
+        slots
+            .get(&hash)?
+            .active
+            .as_ref()?
+            .metadata
+            .borrow()
+            .clone()
+    }
+
+    /// Start bounded low-priority reads, then hold the lease without
+    /// retaining any active ranges or downloading the rest of the file.
     pub fn warm(
         self: &Arc<Self>,
-        info_hash: &str,
-        magnet: &str,
+        source: TorrentSource,
         resume: Option<f64>,
         hold: Duration,
     ) {
-        const MAX_WARM: usize = 4;
-        const TAIL: u64 = 4 * 1024 * 1024;
-        /// Resolving the torrent and opening its streams, which wait for
-        /// metadata and for librqbit's worker permits.
-        const OPEN_TIMEOUT: Duration = Duration::from_secs(30);
         let resume = resume.filter(|fraction| (0.0..1.0).contains(fraction));
-        // The slot is taken before any work starts, so concurrent calls
-        // never hold more than `MAX_WARM` files.
         let mut warm = self
             .warm
             .lock()
             .unwrap();
-        warm.retain(|_, (_, _, task)| !task.is_finished());
-        if warm
-            .get(magnet)
-            .is_some_and(|(_, resumes, _)| *resumes && resume.is_none())
+        if self
+            .cancel
+            .is_cancelled()
         {
             return;
         }
-        if let Some((_, _, replaced)) = warm.remove(magnet) {
-            replaced.abort();
+        warm.retain(|_, item| {
+            !item
+                .task
+                .is_finished()
+        });
+        if warm
+            .get(&source)
+            .is_some_and(|item| item.resumes && resume.is_none())
+        {
+            return;
         }
-        while warm.len() >= MAX_WARM {
-            let Some(oldest) = warm
+        warm.remove(&source);
+        if warm.len() >= MAX_WARM {
+            if let Some(oldest) = warm
                 .iter()
-                .min_by_key(|(_, (started, _, _))| *started)
+                .min_by_key(|(_, item)| item.started)
                 .map(|(key, _)| key.clone())
-            else {
-                break;
-            };
-            if let Some((_, _, task)) = warm.remove(&oldest) {
-                task.abort();
+            {
+                warm.remove(&oldest);
             }
         }
-        let manager = self.clone();
-        let hash = info_hash.to_string();
-        let key = magnet.to_string();
-        let magnet = magnet.to_string();
+        let manager = Arc::downgrade(self);
+        let key = source.clone();
         let task = tokio::spawn(async move {
-            let open = async {
-                let lease = manager
-                    .acquire(&hash)
-                    .await;
-                let (_, file_idx, handle) = manager
-                    .resolve(&magnet)
-                    .await?;
-                let len = handle
-                    .with_metadata(|metadata| {
-                        metadata
-                            .file_infos
-                            .get(file_idx)
-                            .map(|file| file.len)
-                    })?
-                    .context("torrent has no such file")?;
-                let offsets = [0, len.saturating_sub(TAIL)]
-                    .into_iter()
-                    .chain(resume.map(|fraction| (len as f64 * fraction) as u64));
-                let mut streams = Vec::new();
-                for offset in offsets {
-                    use tokio::io::AsyncSeekExt;
-                    let mut stream = handle
-                        .clone()
-                        .stream(file_idx)
-                        .await?;
-                    stream
-                        .seek(std::io::SeekFrom::Start(offset))
-                        .await?;
-                    streams.push(stream);
-                }
-                anyhow::Ok((lease, streams))
+            let Some(manager) = manager.upgrade() else {
+                return;
             };
-            match tokio::time::timeout(OPEN_TIMEOUT, open).await {
-                Ok(Ok(_held)) => tokio::time::sleep(hold).await,
-                Ok(Err(error)) => warn!(%hash, "failed to warm torrent: {error:#}"),
-                Err(_) => warn!(%hash, "timed out warming torrent"),
-            }
-        });
-        warm.insert(key, (tokio::time::Instant::now(), resume.is_some(), task));
-    }
-
-    /// The torrent of `magnet`, added and started if it is not yet, and the
-    /// index of the file to stream.
-    async fn resolve(
-        &self,
-        magnet: &str,
-    ) -> Result<(usize, usize, Arc<ManagedTorrent>)> {
-        let file_idx_override = parse_file_idx_param(magnet);
-        let wanted_file = parse_file_param(magnet);
-        debug!(
-            magnet,
-            ?wanted_file,
-            ?file_idx_override,
-            "resolving torrent"
-        );
-
-        // Every range request of a stream lands here. librqbit's add_torrent
-        // only notices a torrent it already manages after it has fetched the
-        // metadata from peers again (0.3-1.8 s, more for season packs), so look
-        // the torrent up first.
-        let managed = librqbit::Magnet::parse(magnet)
-            .ok()
-            .and_then(|magnet| magnet.as_id20())
-            .and_then(|hash| {
-                self.session
-                    .get(TorrentIdOrHash::Hash(hash))
-            });
-        let added = managed.is_none();
-        let (torrent_id, handle) = match managed {
-            Some(handle) => (handle.id(), handle),
-            None => match self
-                .session
-                .add_torrent(AddTorrent::from_url(magnet), Some(stream_only_options()))
-                .await
-                .context("failed to add torrent")?
-            {
-                AddTorrentResponse::Added(id, h) => (id, h),
-                AddTorrentResponse::AlreadyManaged(id, h) => (id, h),
-                AddTorrentResponse::ListOnly(_) => {
-                    anyhow::bail!("unexpected ListOnly response")
+            let resolved = manager
+                .resolve(&source, true)
+                .await;
+            drop(manager);
+            let file = match resolved {
+                Ok(file) => file,
+                Err(error) => {
+                    debug!("could not prewarm torrent: {error:#}");
+                    return;
                 }
+            };
+            if let Ok(Err(error)) =
+                tokio::time::timeout(METADATA_TIMEOUT, file.warm(resume)).await
+            {
+                debug!("torrent prewarm ended: {error:#}");
+            }
+            tokio::time::sleep(hold).await;
+        });
+        warm.insert(
+            key,
+            Warmer {
+                started: Instant::now(),
+                resumes: resume.is_some(),
+                task,
             },
-        };
-
-        tokio::time::timeout(Duration::from_secs(30), handle.wait_until_initialized())
-            .await
-            .context("timed out waiting for torrent metadata")?
-            .context("torrent initialization failed")?;
-
-        let files = handle.with_metadata(|metadata| {
-            metadata
-                .file_infos
-                .iter()
-                .map(|file| TorrentFile {
-                    name: file
-                        .relative_filename
-                        .to_string_lossy()
-                        .into_owned(),
-                    length: file.len,
-                })
-                .collect::<Vec<_>>()
-        })?;
-        let file_idx =
-            select_file_index(&files, file_idx_override, wanted_file.as_deref())?;
-
-        // A torrent added by another client of the session may have been
-        // added with every file selected. Clear that natural queue as well;
-        // active FileStreams keep requesting their own pieces independently.
-        // Torrents found managed were added here with none, and clearing
-        // again on each range request rewrites the session's persistence.
-        let api = Api::new(
-            self.session
-                .clone(),
-            None,
-            None,
         );
-        if added {
-            api.api_torrent_action_update_only_files(
-                TorrentIdOrHash::Id(torrent_id),
-                &std::collections::HashSet::new(),
-            )
-            .await
-            .context("failed to clear torrent file selection")?;
-        }
-        if !matches!(
-            handle
-                .stats()
-                .state,
-            TorrentStatsState::Live
-        ) {
-            if let Err(error) = api
-                .api_torrent_action_start(TorrentIdOrHash::Id(torrent_id))
-                .await
-            {
-                // Another request may have started the torrent between the
-                // state check and this action. Only suppress that race.
-                if matches!(
-                    handle
-                        .stats()
-                        .state,
-                    TorrentStatsState::Live
-                ) {
-                    debug!(torrent_id, "torrent was started concurrently");
-                } else {
-                    return Err(error).context("failed to start torrent");
-                }
-            }
-        }
-
-        debug!(
-            torrent_id,
-            file_idx,
-            file = %files[file_idx].name,
-            file_count = files.len(),
-            "selected torrent stream file"
-        );
-
-        Ok((torrent_id, file_idx, handle))
     }
 
-    /// Delete managed torrents and their files, skipping any whose ID is in `active`.
-    pub async fn delete_unused_with_files(
-        &self,
-        active: &std::collections::HashSet<usize>,
-    ) -> Result<usize> {
-        let leases = self
-            .leases
+    pub fn remove_unused(&self) -> usize {
+        let mut slots = self
+            .slots
             .lock()
-            .await;
-        let api = Api::new(
-            self.session
-                .clone(),
-            None,
-            None,
-        );
-        let ids: Vec<_> = api
-            .api_torrent_list()
-            .torrents
-            .into_iter()
-            .filter(|torrent| {
-                !leases
-                    .get(
-                        &torrent
-                            .info_hash
-                            .to_ascii_lowercase(),
-                    )
-                    .is_some_and(|lease| lease.strong_count() != 0)
-            })
-            .filter_map(|t| t.id)
-            .filter(|id| !active.contains(id))
-            .collect();
-        let count = ids.len();
-        for id in ids {
-            if let Err(e) = api
-                .api_torrent_action_delete(TorrentIdOrHash::Id(id))
-                .await
-            {
-                warn!(id, "failed to delete torrent: {e:#}");
-            }
-        }
-        Ok(count)
+            .unwrap();
+        let before = slots.len();
+        slots.retain(|_, slot| slot.held());
+        before - slots.len()
     }
 
-    /// Parse the torrent ID out of a librqbit stream URL.
-    /// Format: `http://127.0.0.1:{port}/torrents/{id}/stream/{file_idx}`
-    pub fn torrent_id_from_url(url: &str) -> Option<usize> {
-        let after_host = url
-            .split_once("//")?
-            .1
-            .split_once('/')?
-            .1;
-        let mut parts = after_host.splitn(3, '/');
-        if parts.next()? != "torrents" {
-            return None;
-        }
-        parts
-            .next()?
-            .parse()
-            .ok()
-    }
-
-    /// Apply upload/download speed limits.  0 = no limit (for download) or
-    /// effectively-disabled (for upload — 1 bps is used since the API requires
-    /// `NonZeroU32`).
     pub fn update_limits(&self, upload_kbps: i64, download_kbps: i64) {
-        use std::num::NonZeroU32;
-        // upload: 0 means "don't seed" — clamp to 1 bps (librqbit requires NonZero)
-        let upload = NonZeroU32::new(if upload_kbps <= 0 {
-            1
-        } else {
-            (upload_kbps as u32).saturating_mul(1024)
-        });
-        // download: 0 means unlimited → None
-        let download = if download_kbps <= 0 {
-            None
-        } else {
-            NonZeroU32::new((download_kbps as u32).saturating_mul(1024))
-        };
-        self.session
-            .ratelimits
-            .set_upload_bps(upload);
-        self.session
-            .ratelimits
-            .set_download_bps(download);
+        self.discovery
+            .update_limits(upload_kbps, download_kbps);
+    }
+
+    fn stop(&self) {
+        self.cancel
+            .cancel();
+        self.warm
+            .lock()
+            .unwrap()
+            .clear();
+        let slots = std::mem::take(
+            &mut *self
+                .slots
+                .lock()
+                .unwrap(),
+        );
+        drop(slots);
+    }
+
+    pub async fn shutdown(&self) {
+        self.stop();
+        let listener = self
+            .listener
+            .lock()
+            .unwrap()
+            .take();
+        if let Some(listener) = listener {
+            let _ = listener.await;
+        }
+    }
+}
+
+impl Drop for TorrentManager {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+fn allowed_ip(ip: IpAddr) -> bool {
+    let ip = ip.to_canonical();
+    if cfg!(test) && ip.is_loopback() {
+        return true;
+    }
+    if crate::stream::is_internal_ip(ip) || ip.is_multicast() {
+        return false;
+    }
+    match ip {
+        IpAddr::V4(v4) => {
+            !matches!(v4.octets(), [0 | 240..=255, ..] | [198, 18 | 19, ..])
+                && !v4.is_documentation()
+        }
+        IpAddr::V6(v6) => {
+            (v6.segments()[0] & 0xe000) == 0x2000
+                && !matches!(
+                    v6.segments(),
+                    [0x2001, 0x0db8, ..] | [0x3fff, 0x0000..=0x0fff, ..]
+                )
+        }
     }
 }
 
@@ -665,15 +733,16 @@ impl crate::stream::StreamInfo {
         else {
             return Vec::new();
         };
-        let Some(files) = torrent.managed_torrent_files(info_hash) else {
+        let Some(metadata) = torrent.managed_metadata(info_hash) else {
             return Vec::new();
         };
+        let files = &metadata.files;
         let Ok(selected_idx) =
-            select_file_index(&files, *file_idx, file_hint.as_deref())
+            select_file_index(files, *file_idx, file_hint.as_deref())
         else {
             return Vec::new();
         };
-        select_sidecar_subtitles(&files, selected_idx)
+        select_sidecar_subtitles(files, selected_idx)
             .into_iter()
             .map(|sidecar| crate::addons::SubtitleInfo {
                 id: format!("torrent:{info_hash}:{}", sidecar.file_idx),
@@ -695,16 +764,6 @@ impl crate::stream::StreamInfo {
                 ai_translated: None,
             })
             .collect()
-    }
-}
-
-fn stream_only_options() -> AddTorrentOptions {
-    AddTorrentOptions {
-        // An empty selection leaves piece ownership to librqbit's HTTP
-        // FileStream. Metadata lookup therefore cannot start downloading or
-        // allocating every file in a bundle.
-        only_files: Some(Vec::new()),
-        ..Default::default()
     }
 }
 
@@ -803,7 +862,7 @@ fn select_sidecar_subtitles(
     let videos_in_parent = files
         .iter()
         .filter(|file| {
-            if !is_video_file(&file.name) {
+            if file.padding || !is_video_file(&file.name) {
                 return false;
             }
             let normalized = file
@@ -820,7 +879,8 @@ fn select_sidecar_subtitles(
         .iter()
         .enumerate()
         .filter_map(|(file_idx, file)| {
-            if file.length == 0
+            if file.padding
+                || file.length == 0
                 || file.length > 20 * 1024 * 1024
                 || !is_supported_sidecar_subtitle(&file.name)
             {
@@ -896,8 +956,10 @@ fn select_file_index(
             .iter()
             .enumerate()
             .find(|(_, file)| {
-                (is_video_file(&file.name)
-                    || (wanted_is_sidecar && is_supported_sidecar_subtitle(&file.name)))
+                !file.padding
+                    && (is_video_file(&file.name)
+                        || (wanted_is_sidecar
+                            && is_supported_sidecar_subtitle(&file.name)))
                     && (file
                         .name
                         .eq_ignore_ascii_case(wanted)
@@ -914,7 +976,7 @@ fn select_file_index(
     if let Some(index) = requested_idx.filter(|index| {
         files
             .get(*index)
-            .is_some_and(|file| is_video_file(&file.name))
+            .is_some_and(|file| !file.padding && is_video_file(&file.name))
     }) {
         return Ok(index);
     }
@@ -922,7 +984,7 @@ fn select_file_index(
     let mut videos: Vec<(usize, &TorrentFile)> = files
         .iter()
         .enumerate()
-        .filter(|(_, file)| is_video_file(&file.name))
+        .filter(|(_, file)| !file.padding && is_video_file(&file.name))
         .collect();
     if videos.len() == 1 {
         return Ok(videos[0].0);
@@ -955,166 +1017,383 @@ fn select_file_index(
     }
 }
 
-/// Extract the `file=` query parameter we encode into our magnet URIs.
-fn parse_file_param(magnet: &str) -> Option<String> {
-    let query = magnet
-        .split_once('?')?
-        .1;
-    url::form_urlencoded::parse(query.as_bytes())
-        .find(|(k, _)| k == "file")
-        .map(|(_, v)| v.into_owned())
-}
-
-/// Extract the `file_idx=` query parameter we encode into our magnet URIs.
-fn parse_file_idx_param(magnet: &str) -> Option<usize> {
-    let query = magnet
-        .split_once('?')?
-        .1;
-    url::form_urlencoded::parse(query.as_bytes())
-        .find(|(k, _)| k == "file_idx")
-        .and_then(|(_, v)| {
-            v.parse()
-                .ok()
-        })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sha1::{Digest, Sha1};
 
-    #[tokio::test]
-    async fn resolving_a_managed_torrent_does_not_fetch_its_metadata_again() {
-        let dir = tempfile::tempdir().unwrap();
-        let manager = TorrentManager::new(
-            dir.path()
-                .join("data"),
-            dir.path()
-                .join("cache"),
-            None,
-            true,
-            None,
-        )
-        .await
-        .unwrap();
-        manager.session.add_torrent(
-            AddTorrent::from_bytes(&b"d4:infod6:lengthi1e4:name5:x.mkv12:piece lengthi16384e6:pieces20:....................ee"[..]),
-            Some(AddTorrentOptions { paused: true, disable_trackers: true, ..Default::default() }),
-        ).await.unwrap();
-        let hash = Api::new(
-            manager
-                .session
-                .clone(),
-            None,
-            None,
-        )
-        .api_torrent_list()
-        .torrents[0]
-            .info_hash
-            .clone();
+    const INFO: &[u8] = b"d6:lengthi1e4:name5:x.mkv12:piece lengthi16384e6:pieces20:....................e";
 
-        // With DHT off and no trackers, fetching the metadata from peers
-        // would never finish.
-        let (url, _) = tokio::time::timeout(
-            Duration::from_secs(5),
-            manager.resolve_url(&format!("magnet:?xt=urn:btih:{hash}")),
-        )
-        .await
-        .expect("resolve_url fetched the metadata of a managed torrent")
-        .unwrap();
-        assert!(url.ends_with("/stream/0"), "{url}");
+    fn source(hash: &str) -> TorrentSource {
+        TorrentSource {
+            info_hash: hash.to_owned(),
+            file_idx: None,
+            file_hint: None,
+            trackers: Vec::new(),
+        }
     }
 
-    #[tokio::test]
-    async fn restart_deletes_torrents_restored_from_the_last_run() {
-        let dir = tempfile::tempdir().unwrap();
-        let start = || {
-            TorrentManager::new(
-                dir.path()
-                    .join("data"),
-                dir.path()
-                    .join("cache"),
-                None,
-                true,
-                None,
-            )
-        };
-        let list = |manager: &TorrentManager| {
-            Api::new(
-                manager
-                    .session
-                    .clone(),
-                None,
-                None,
-            )
-            .api_torrent_list()
-            .torrents
-            .len()
-        };
-
-        let manager = start()
-            .await
-            .unwrap();
-        manager.session.add_torrent(
-            AddTorrent::from_bytes(&b"d4:infod6:lengthi1e4:name1:x12:piece lengthi16384e6:pieces20:....................ee"[..]),
-            Some(AddTorrentOptions { paused: true, disable_trackers: true, ..Default::default() }),
-        ).await.unwrap();
-        assert_eq!(list(&manager), 1);
-        manager
-            .session
-            .stop()
-            .await;
-        drop(manager);
-
-        let manager = start()
-            .await
-            .unwrap();
-        assert_eq!(list(&manager), 0);
-    }
-
-    #[tokio::test]
-    async fn cleanup_waits_for_sessions_and_readers_and_respects_reacquisition() {
+    async fn fixture() -> (Arc<TorrentManager>, TorrentSource) {
         let dir = tempfile::tempdir().unwrap();
         let manager = Arc::new(
             TorrentManager::new(
                 dir.path()
-                    .join("data"),
-                dir.path()
-                    .join("cache"),
-                None,
+                    .to_owned(),
                 true,
-                None,
+                Some(0),
             )
             .await
             .unwrap(),
         );
+        let hash = Id20::new(Sha1::digest(INFO).into());
+        let source = source(&hash.as_string());
+        let _lease = manager
+            .acquire(&source.info_hash)
+            .unwrap();
+        // Seed authenticated metadata without starting any external discovery.
+        let active = Active::new(hash, &manager.discovery).unwrap();
+        active
+            .swarm
+            .provide_metadata(INFO)
+            .unwrap();
+        manager
+            .slots
+            .lock()
+            .unwrap()
+            .get_mut(&hash)
+            .unwrap()
+            .active = Some(active);
+        (manager, source)
+    }
+
+    #[test]
+    fn validates_and_normalizes_hashes() {
+        let hash = parse_hash("000102030405060708090a0b0c0d0e0f10111213").unwrap();
+        assert_eq!(
+            parse_hash("aaaqeayeaudaocajbifqydiob4ibceqt").unwrap(),
+            hash
+        );
+        assert!(parse_hash(&"0".repeat(40)).is_err());
+        assert!(parse_hash("xyz").is_err());
+        assert!(parse_hash(&format!("{}&tr=bad", hash.as_string())).is_err());
+    }
+
+    #[test]
+    fn warm_ranges_are_bounded_and_disjoint() {
+        assert!(warm_windows(0, None).is_empty());
+        assert_eq!(warm_windows(100, Some(0.5)), [(0, 100)]);
+        assert_eq!(
+            warm_windows(1024 << 20, Some(0.5)),
+            [
+                (0, 128 << 10),
+                ((1024 << 20) - (64 << 10), 64 << 10),
+                (512 << 20, 128 << 10)
+            ]
+        );
+        for fraction in [None, Some(0.0), Some(f64::NAN), Some(1.0), Some(0.99)] {
+            for length in [1, (128 << 10) + 2, 200 << 10, 20 << 20, u64::MAX] {
+                let mut reads = warm_windows(length, fraction);
+                reads.sort_unstable();
+                let mut last = 0;
+                for (offset, n) in reads {
+                    assert!(offset >= last && n > 0 && n <= 128 << 10);
+                    last = offset + n;
+                    assert!(last <= length);
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn metadata_is_shared_without_media_reads_and_shutdown_releases_listener() {
+        let (manager, mut source) = fixture().await;
+        let port = manager
+            .discovery
+            .port;
+        source.trackers = vec![
+            crate::stream::TrackerUrl::try_new("http://192.0.2.1/no".to_owned())
+                .unwrap(),
+        ];
+        let first = manager
+            .resolve(&source, false)
+            .await
+            .unwrap();
+        let second = manager
+            .resolve(&source, false)
+            .await
+            .unwrap();
+        assert_eq!(first.name, "x.mkv");
+        assert_eq!(first.length, 1);
+        assert!(Arc::ptr_eq(&first.swarm, &second.swarm));
+        assert_eq!(
+            first
+                .swarm
+                .stats()
+                .requests,
+            0
+        );
+        assert_eq!(
+            first
+                .swarm
+                .stats()
+                .ranges,
+            0
+        );
+        assert_eq!(manager.remove_unused(), 0);
+        let mut reader = first
+            .reader(0, 1)
+            .unwrap();
+        assert_eq!(
+            first
+                .swarm
+                .stats()
+                .ranges,
+            1
+        );
+        manager
+            .shutdown()
+            .await;
+        let mut data = Vec::new();
+        assert!(
+            tokio::io::AsyncReadExt::read_to_end(&mut reader, &mut data)
+                .await
+                .is_err()
+        );
+        assert!(
+            manager
+                .resolve(&source, false)
+                .await
+                .is_err()
+        );
+        let _listener = std::net::TcpListener::bind(("0.0.0.0", port)).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_prefetch_proxy_body_yields_to_playback() {
+        let (manager, mut source) = fixture().await;
+        source.trackers = vec![
+            crate::stream::TrackerUrl::try_new("http://192.0.2.1/test".to_owned())
+                .unwrap(),
+        ];
+        let hash = parse_hash(&source.info_hash).unwrap();
+        let mut headers = http::HeaderMap::new();
+        headers.insert("x-remux-prefetch", http::HeaderValue::from_static("1"));
+        let prefetch = source
+            .serve_inner(&manager, &headers)
+            .await
+            .unwrap();
+        let evictable = || {
+            manager
+                .slots
+                .lock()
+                .unwrap()[&hash]
+                .eviction_order(false)
+                .is_some()
+        };
+        assert!(evictable());
+        let viewer = source
+            .serve_inner(&manager, &http::HeaderMap::new())
+            .await
+            .unwrap();
+        assert!(!evictable());
+        drop(viewer);
+        assert!(evictable());
+        assert_eq!(manager.remove_unused(), 0);
+        drop(prefetch);
+        assert_eq!(manager.remove_unused(), 1);
+        manager
+            .shutdown()
+            .await;
+    }
+
+    #[tokio::test]
+    async fn a_foreground_viewer_can_displace_only_a_warmer() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = TorrentManager::new(
+            dir.path()
+                .to_owned(),
+            true,
+            Some(0),
+        )
+        .await
+        .unwrap();
+        let mut leases = Vec::new();
+        let hint =
+            crate::stream::TrackerUrl::try_new("http://192.0.2.1/disabled".to_owned())
+                .unwrap();
+        let request = |id: u8| TorrentSource {
+            trackers: vec![hint.clone()],
+            ..source(&Id20::new([id; 20]).as_string())
+        };
+        for id in 1..=MAX_SWARMS {
+            let source = request(id as u8);
+            let lease = manager
+                .acquire_for(&source.info_hash, id == 1)
+                .unwrap();
+            manager
+                .open(&lease, &source)
+                .unwrap();
+            leases.push(lease);
+        }
+        let next = request(99);
+        let warm = manager
+            .acquire_for(&next.info_hash, true)
+            .unwrap();
+        assert!(
+            manager
+                .open(&warm, &next)
+                .is_err()
+        );
+        let play = manager
+            .acquire(&next.info_hash)
+            .unwrap();
+        manager
+            .open(&play, &next)
+            .unwrap();
+        assert!(
+            !manager
+                .slots
+                .lock()
+                .unwrap()
+                .contains_key(&leases[0].hash)
+        );
+        assert_eq!(
+            manager
+                .slots
+                .lock()
+                .unwrap()
+                .len(),
+            MAX_SWARMS
+        );
+        let extra = request(100);
+        let extra_lease = manager
+            .acquire(&extra.info_hash)
+            .unwrap();
+        assert!(
+            manager
+                .open(&extra_lease, &extra)
+                .is_err()
+        );
+        drop(leases);
+        drop(warm);
+        assert_eq!(manager.remove_unused(), MAX_SWARMS - 1);
+        drop(play);
+        assert_eq!(manager.remove_unused(), 1);
+        manager
+            .shutdown()
+            .await;
+    }
+
+    #[tokio::test]
+    async fn incoming_peer_is_routed_by_hash_without_consuming_handshake() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (manager, source) = fixture().await;
+        let lease = manager
+            .acquire(&source.info_hash)
+            .unwrap();
+        let mut socket = tokio::net::TcpStream::connect((
+            "127.0.0.1",
+            manager
+                .discovery
+                .port,
+        ))
+        .await
+        .unwrap();
+        let mut hello = [0; 68];
+        hello[..20].copy_from_slice(b"\x13BitTorrent protocol");
+        hello[28..48].copy_from_slice(
+            &lease
+                .hash
+                .0,
+        );
+        hello[48..].fill(23);
+        socket
+            .write_all(&hello[..20])
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        socket
+            .write_all(&hello[20..48])
+            .await
+            .unwrap();
+        let mut reply = [0; 68];
+        tokio::time::timeout(Duration::from_secs(3), socket.read_exact(&mut reply))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(reply[28..48], hello[28..48]);
+        socket
+            .write_all(&hello[48..])
+            .await
+            .unwrap();
+        manager
+            .shutdown()
+            .await;
+    }
+
+    #[tokio::test]
+    async fn reconfiguring_bandwidth_keeps_the_pending_reader() {
+        let (manager, mut source) = fixture().await;
+        source.trackers = vec![
+            crate::stream::TrackerUrl::try_new("http://192.0.2.1/disabled".to_owned())
+                .unwrap(),
+        ];
+        let file = manager
+            .resolve(&source, false)
+            .await
+            .unwrap();
+        let mut reader = file
+            .reader(0, 1)
+            .unwrap();
+        file.swarm
+            .online(false)
+            .unwrap();
+        let wait = tokio::io::AsyncReadExt::read_u8(&mut reader);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(30), wait)
+                .await
+                .is_err()
+        );
+        file.swarm
+            .online(true)
+            .unwrap();
+        manager.update_limits(0, 256);
+        let wait = tokio::io::AsyncReadExt::read_u8(&mut reader);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(30), wait)
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            file.swarm
+                .stats()
+                .ranges,
+            1
+        );
+        drop(reader);
+        assert_eq!(
+            file.swarm
+                .stats()
+                .ranges,
+            0
+        );
+        manager
+            .shutdown()
+            .await;
+    }
+
+    #[tokio::test]
+    async fn cleanup_waits_for_sessions_and_readers_and_respects_reacquisition() {
+        let (manager, source) = fixture().await;
         let (server, guard, token) =
             crate::integration_test::authenticated_server().await;
         let sessions = &guard
             .0
             .sessions;
-        // A tiny paused torrent exercises real librqbit deletion without
-        // requiring DHT, trackers, peers, or a downloaded media fixture.
-        manager.session.add_torrent(
-            AddTorrent::from_bytes(&b"d4:infod6:lengthi1e4:name1:x12:piece lengthi16384e6:pieces20:....................ee"[..]),
-            Some(AddTorrentOptions { paused: true, disable_trackers: true, ..Default::default() }),
-        ).await.unwrap();
-        let api = Api::new(
-            manager
-                .session
-                .clone(),
-            None,
-            None,
-        );
-        let hash = api
-            .api_torrent_list()
-            .torrents[0]
+        let hash = source
             .info_hash
-            .clone();
-        let hash = hash.as_str();
+            .as_str();
         let other = "abcdefabcdefabcdefabcdefabcdefabcdefabcd";
-
-        // Requests may precede playback reports; these references must still
-        // be released by stop. Two viewers share the very same torrent.
         sessions
             .retain_torrent("viewer-a", &manager, hash)
             .await;
@@ -1123,41 +1402,18 @@ mod tests {
             .await;
         let reader = manager
             .acquire(hash)
-            .await;
+            .unwrap();
         let weak = Arc::downgrade(&reader);
         sessions
             .stop("viewer-a")
             .await;
-        manager
-            .delete_if_unused(hash)
-            .await
-            .unwrap();
-        assert!(
-            weak.upgrade()
-                .is_some()
-        );
-        assert_eq!(
-            api.api_torrent_list()
-                .torrents
-                .len(),
-            1
-        );
-        assert_eq!(
-            manager
-                .delete_unused_with_files(&Default::default())
-                .await
-                .unwrap(),
-            0
-        );
+        assert_eq!(manager.remove_unused(), 0);
         drop(reader);
         assert!(
             weak.upgrade()
                 .is_some(),
             "viewer-b still owns the torrent"
         );
-
-        // Changing a selected source doesn't change the recorded reference
-        // for an existing session; both actual sources are retained.
         sessions
             .retain_torrent("viewer-b", &manager, other)
             .await;
@@ -1168,45 +1424,17 @@ mod tests {
             weak.upgrade()
                 .is_none()
         );
-        let next_episode = manager
+        let next = manager
             .acquire(hash)
-            .await;
-        manager
-            .delete_if_unused(hash)
-            .await
             .unwrap();
+        assert_eq!(manager.remove_unused(), 0);
+        drop(next);
+        assert_eq!(manager.remove_unused(), 1);
         assert!(
             manager
-                .leases
+                .slots
                 .lock()
-                .await
-                .contains_key(hash)
-        );
-        assert_eq!(
-            api.api_torrent_list()
-                .torrents
-                .len(),
-            1
-        );
-        drop(next_episode);
-        manager
-            .delete_if_unused(hash)
-            .await
-            .unwrap();
-        manager
-            .delete_if_unused(other)
-            .await
-            .unwrap();
-        assert!(
-            manager
-                .leases
-                .lock()
-                .await
-                .is_empty()
-        );
-        assert!(
-            api.api_torrent_list()
-                .torrents
+                .unwrap()
                 .is_empty()
         );
 
@@ -1235,7 +1463,7 @@ mod tests {
         );
         let lease = manager
             .acquire(hash)
-            .await;
+            .unwrap();
         let weak = Arc::downgrade(&lease);
         drop(lease);
         server.post("/sessions/playing/stopped")
@@ -1252,7 +1480,7 @@ mod tests {
             .await;
         let lease = manager
             .acquire(hash)
-            .await;
+            .unwrap();
         let weak = Arc::downgrade(&lease);
         drop(lease);
         let cleanup = sessions
@@ -1276,6 +1504,8 @@ mod tests {
 
     fn file(name: &str, length: u64) -> TorrentFile {
         TorrentFile {
+            padding: false,
+            offset: 0,
             name: name.to_string(),
             length,
         }
@@ -1318,11 +1548,6 @@ mod tests {
         ];
 
         assert_eq!(select_file_index(&files, None, None).unwrap(), 1);
-    }
-
-    #[test]
-    fn metadata_lookup_selects_no_files_for_download() {
-        assert_eq!(stream_only_options().only_files, Some(Vec::new()));
     }
 
     #[test]

@@ -43,6 +43,7 @@ use crate::{
             selected_audio_stream,
         },
         engine::ProgressiveFormat,
+        probe::ProbeMode,
     },
     services::{MediaResolveService, ProbeResult, StreamService, StreamServiceConfig},
 };
@@ -1645,7 +1646,7 @@ async fn prewarm_source(
         .load(media, ranking, prefs)
         .await?;
     service
-        .probe_first(ranking, prefs)
+        .probe_first(ranking, prefs, ProbeMode::Prefetch)
         .await?
         .ok_or_else(|| anyhow!("no source to prefetch: {id}"))
 }
@@ -1713,7 +1714,7 @@ async fn download_source(
     // Also out of each group's fallback, so a failed probe never opens one.
     service.retain_streams(|s| !is_uncached_debrid(s));
     let source = service
-        .probe_first(ranking, prefs)
+        .probe_first(ranking, prefs, ProbeMode::Foreground)
         .await?
         .ok_or_else(|| anyhow!("no source is ready for download: {id}"))?;
     selection.remember_release(ctx, &Release::of(&source));

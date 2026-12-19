@@ -6,8 +6,8 @@ use crate::{
     device_profile::SourceRankingContext,
     ids::{ItemId, StreamGroupId, UserId},
     playback::probe::{
-        ProbeOutcome, ProbeTimeouts, is_rejected_master_playlist, probe_stream,
-        remembered_fallback_id, resolve_stream_root,
+        ProbeMode, ProbeOutcome, ProbeTimeouts, is_rejected_master_playlist,
+        probe_stream, remembered_fallback_id, resolve_stream_root,
     },
 };
 use remux_sdks::{remux::StreamFilter, remuxdb};
@@ -1233,6 +1233,7 @@ impl StreamService {
         &self,
         ranking: Option<SourceRankingContext<'_>>,
         prefs: DefaultStreamPrefs<'_>,
+        mode: ProbeMode,
     ) -> anyhow::Result<Option<db::Media>> {
         let mut sel = self.select_streams();
         let (candidates, _) = self
@@ -1272,6 +1273,7 @@ impl StreamService {
             &first,
             url,
             false,
+            mode,
             ProbeTimeouts {
                 http: limits.timeout,
                 p2p: limits.timeout_p2p,
@@ -1454,6 +1456,7 @@ impl StreamService {
                 &stream,
                 url_opt,
                 skip_probe,
+                ProbeMode::Foreground,
                 ProbeTimeouts {
                     http: timeout,
                     p2p: timeout_p2p,
@@ -1652,17 +1655,16 @@ impl StreamService {
         resume: Option<f64>,
         hold: std::time::Duration,
     ) {
-        let Some((hash, magnet)) = source
+        let Some(source) = source
             .stream_info
             .as_ref()
             .and_then(|si| {
                 si.descriptor
-                    .torrent_magnet()
+                    .torrent_source()
             })
         else {
             return;
         };
-        let hash = hash.to_string();
         let torrent = ctx
             .torrent
             .clone();
@@ -1672,7 +1674,7 @@ impl StreamService {
                 .await
                 .clone()
             {
-                torrent.warm(&hash, &magnet, resume, hold);
+                torrent.warm(source, resume, hold);
             }
         });
     }

@@ -80,7 +80,7 @@ pub fn is_internal_host(host: &str) -> bool {
     )
 }
 
-fn is_internal_ip(ip: std::net::IpAddr) -> bool {
+pub(crate) fn is_internal_ip(ip: std::net::IpAddr) -> bool {
     match ip {
         std::net::IpAddr::V4(v4) => {
             v4.is_private()
@@ -390,10 +390,7 @@ impl StreamDescriptor {
         )
     }
 
-    /// Instantiate the runtime service for self-contained variants.
-    /// Do **not** call this for `Opendal` — those must go through the addon.
-    /// A torrent's info hash and the magnet its stream resolves.
-    pub(crate) fn torrent_magnet(&self) -> Option<(&str, String)> {
+    pub(crate) fn torrent_source(&self) -> Option<TorrentSource> {
         let Self::Torrent {
             info_hash,
             file_hint,
@@ -403,15 +400,16 @@ impl StreamDescriptor {
         else {
             return None;
         };
-        let source = TorrentSource {
+        Some(TorrentSource {
             info_hash: info_hash.clone(),
             file_hint: file_hint.clone(),
             file_idx: *file_idx,
             trackers: trackers.clone(),
-        };
-        Some((info_hash, source.to_magnet()))
+        })
     }
 
+    /// Instantiate the runtime service for self-contained variants.
+    /// Do **not** call this for `Opendal` — those must go through the addon.
     pub fn into_source(self) -> Box<dyn StreamSource> {
         match self {
             Self::Http {
@@ -935,7 +933,7 @@ pub struct LocalSource {
 
 /// Public trackers used as fallback when a torrent stream provides none.
 /// Sourced from https://github.com/ngosang/trackerslist (trackers_best).
-const DEFAULT_TRACKERS: &[&str] = &[
+pub(crate) const DEFAULT_TRACKERS: &[&str] = &[
     "udp://tracker.opentrackr.org:1337/announce",
     "udp://open.demonii.com:1337/announce",
     "udp://open.stealth.si:80/announce",
@@ -945,6 +943,7 @@ const DEFAULT_TRACKERS: &[&str] = &[
     "udp://tracker.srv00.com:6969/announce",
 ];
 
+#[derive(Clone, Debug, Eq, PartialEq, Hash)]
 pub struct TorrentSource {
     pub info_hash: String,
     pub file_hint: Option<String>,
@@ -952,56 +951,12 @@ pub struct TorrentSource {
     pub trackers: Vec<TrackerUrl>,
 }
 
-impl TorrentSource {
-    fn to_magnet(&self) -> String {
-        let mut m = format!("magnet:?xt=urn:btih:{}", self.info_hash);
-        let trackers = &self.trackers;
-        if trackers.is_empty() {
-            for t in DEFAULT_TRACKERS {
-                m.push_str(&format!("&tr={}", urlencoding::encode(t)));
-            }
-        } else {
-            for t in trackers {
-                let t: &str = t.as_ref();
-                m.push_str(&format!("&tr={}", urlencoding::encode(t)));
-            }
-        }
-        if let Some(idx) = self.file_idx {
-            m.push_str(&format!("&file_idx={}", idx));
-        }
-        if let Some(hint) = &self.file_hint {
-            m.push_str(&format!("&file={}", urlencoding::encode(hint)));
-        }
-        m
-    }
-}
-
 impl HttpSource {
-    async fn serve_inner(
-        &self,
-        headers: &HeaderMap,
-        bound_finite_ranges: bool,
-    ) -> Result<Response> {
-        let requested_range = bound_finite_ranges
-            .then(|| {
-                headers
-                    .get(http::header::RANGE)
-                    .and_then(|value| {
-                        value
-                            .to_str()
-                            .ok()
-                    })
-                    .and_then(parse_open_or_finite_range)
-            })
-            .flatten();
+    async fn serve_inner(&self, headers: &HeaderMap) -> Result<Response> {
         let mut req = STREAM_PROXY_CLIENT
             .clone()
             .get(&self.url);
-        if let Some((start, _)) = requested_range {
-            // librqbit accepts only `bytes=N-`. Normalize finite ranges and
-            // cap the proxied response body to the client's requested length.
-            req = req.header(http::header::RANGE, format!("bytes={start}-"));
-        } else if let Some(v) = headers.get(http::header::RANGE) {
+        if let Some(v) = headers.get(http::header::RANGE) {
             req = req.header(http::header::RANGE, v.clone());
         }
         for (k, v) in &self.request_headers {
@@ -1036,33 +991,6 @@ impl HttpSource {
         let upstream_headers = upstream
             .headers()
             .clone();
-        let total_length = upstream_headers
-            .get(http::header::CONTENT_RANGE)
-            .and_then(|value| {
-                value
-                    .to_str()
-                    .ok()
-            })
-            .and_then(|value| value.rsplit_once('/'))
-            .and_then(|(_, total)| {
-                total
-                    .parse::<u64>()
-                    .ok()
-            });
-        let bounded_range = requested_range
-            .filter(|(_, end)| {
-                end.is_some() && upstream_status == http::StatusCode::PARTIAL_CONTENT
-            })
-            .map(|(start, end)| {
-                let requested_end = end.expect("filtered to finite range");
-                let end = total_length
-                    .map(|total| requested_end.min(total.saturating_sub(1)))
-                    .unwrap_or(requested_end);
-                let length = end
-                    .saturating_sub(start)
-                    .saturating_add(1);
-                (start, end, length)
-            });
         let client_range = headers
             .get(http::header::RANGE)
             .and_then(|value| {
@@ -1085,88 +1013,49 @@ impl HttpSource {
                     .parse::<u64>()
                     .ok()
             });
-        let self_served = (client_range.is_some()
-            && requested_range.is_none()
-            && upstream_status == http::StatusCode::OK)
-            .then(|| match (client_range, upstream_length) {
-                (range, Some(total)) => match resolve_range(range, total) {
-                    RangeRequest::Partial(start, end) => {
-                        Some((start, end, Some(total)))
-                    }
+        let self_served = match (upstream_status, client_range, upstream_length) {
+            (http::StatusCode::OK, Some(range), Some(total)) => {
+                match resolve_range(Some(range), total) {
+                    RangeRequest::Partial(start, end) => Some((start, end, total)),
                     RangeRequest::Unsatisfiable => {
-                        Some((u64::MAX, u64::MAX, Some(total)))
+                        return Ok(range_not_satisfiable(total));
                     }
                     RangeRequest::Full => None,
-                },
-                // Unknown length: the real bounds cannot be determined, so
-                // keep the plain 200 rather than advertise made-up offsets.
-                _ => None,
-            })
-            .flatten();
-        if let Some((u64::MAX, _, Some(total))) = self_served {
-            return Ok(range_not_satisfiable(total));
-        }
+                }
+            }
+            // A body of unknown size cannot be sliced reliably.
+            _ => None,
+        };
         let stream = upstream
             .bytes_stream()
             .map_err(io::Error::other);
         if let Some((start, end, total)) = self_served {
-            let end = total
-                .map(|total| end.min(total.saturating_sub(1)))
-                .unwrap_or(end);
             let length = end - start + 1;
             let mut reader = Box::pin(StreamReader::new(stream));
             tokio::io::copy(&mut (&mut reader).take(start), &mut tokio::io::sink())
                 .await
                 .context_bad_request("upstream read failed")?;
-            let mut resp = Response::builder()
+            let content_type = upstream_headers
+                .get(http::header::CONTENT_TYPE)
+                .cloned()
+                .unwrap_or_else(|| {
+                    http::HeaderValue::from_static("application/octet-stream")
+                });
+            return Ok(Response::builder()
                 .status(http::StatusCode::PARTIAL_CONTENT)
+                .header(http::header::CONTENT_TYPE, content_type)
+                .header(http::header::ACCEPT_RANGES, "bytes")
+                .header(http::header::CONTENT_LENGTH, length)
+                .header(
+                    http::header::CONTENT_RANGE,
+                    format!("bytes {start}-{end}/{total}"),
+                )
                 .body(Body::from_stream(ReaderStream::new(reader.take(length))))
-                .unwrap();
-            let out = resp.headers_mut();
-            if let Some(v) = upstream_headers.get(http::header::CONTENT_TYPE) {
-                out.insert(http::header::CONTENT_TYPE, v.clone());
-            } else {
-                out.insert(
-                    http::header::CONTENT_TYPE,
-                    http::HeaderValue::from_static("application/octet-stream"),
-                );
-            }
-            out.insert(
-                http::header::ACCEPT_RANGES,
-                http::HeaderValue::from_static("bytes"),
-            );
-            if total.is_some() {
-                out.insert(
-                    http::header::CONTENT_LENGTH,
-                    http::HeaderValue::from_str(&length.to_string())
-                        .expect("range length is a valid header"),
-                );
-            }
-            out.insert(
-                http::header::CONTENT_RANGE,
-                http::HeaderValue::from_str(&format!(
-                    "bytes {start}-{end}/{}",
-                    total
-                        .map(|t| t.to_string())
-                        .unwrap_or_else(|| "*".to_string())
-                ))
-                .expect("range is a valid header"),
-            );
-            return Ok(resp);
+                .unwrap());
         }
-        let body = if let Some((_, _, length)) = bounded_range {
-            Body::from_stream(ReaderStream::new(StreamReader::new(stream).take(length)))
-        } else {
-            Body::from_stream(stream)
-        };
-
         let mut resp = Response::builder()
-            .status(if bounded_range.is_some() {
-                http::StatusCode::PARTIAL_CONTENT
-            } else {
-                upstream_status
-            })
-            .body(body)
+            .status(upstream_status)
+            .body(Body::from_stream(stream))
             .unwrap();
         let out = resp.headers_mut();
         for (k, v) in &upstream_headers {
@@ -1177,21 +1066,6 @@ impl HttpSource {
                 }
                 _ => {}
             }
-        }
-        if let Some((start, end, length)) = bounded_range {
-            out.insert(
-                http::header::CONTENT_LENGTH,
-                http::HeaderValue::from_str(&length.to_string())
-                    .expect("range length is a valid header"),
-            );
-            let total = total_length
-                .map(|total| total.to_string())
-                .unwrap_or_else(|| "*".to_string());
-            out.insert(
-                http::header::CONTENT_RANGE,
-                http::HeaderValue::from_str(&format!("bytes {start}-{end}/{total}"))
-                    .expect("range is a valid header"),
-            );
         }
         if !out.contains_key(http::header::CONTENT_TYPE) {
             out.insert(
@@ -1206,29 +1080,10 @@ impl HttpSource {
     }
 }
 
-fn parse_open_or_finite_range(range: &str) -> Option<(u64, Option<u64>)> {
-    let bytes = range.strip_prefix("bytes=")?;
-    let (start, end) = bytes.split_once('-')?;
-    if start.is_empty() || end.contains(',') {
-        return None;
-    }
-    let start = start
-        .parse()
-        .ok()?;
-    let end = (!end.is_empty())
-        .then(|| {
-            end.parse()
-                .ok()
-        })
-        .flatten();
-    end.is_none_or(|end| end >= start)
-        .then_some((start, end))
-}
-
 #[async_trait]
 impl StreamSource for HttpSource {
     async fn serve(&self, _state: &AppState, headers: &HeaderMap) -> Result<Response> {
-        self.serve_inner(headers, false)
+        self.serve_inner(headers)
             .await
     }
 }
@@ -1303,35 +1158,103 @@ impl StreamSource for TorrentSource {
             .clone()
             .ok_or_else(|| anyhow::anyhow!("P2P is disabled"))
             .context_bad_request("P2P is disabled")?;
-        let lease = torrent
-            .acquire(&self.info_hash)
-            .await;
-        let (resolved, len) = torrent
-            .resolve_url(&self.to_magnet())
+        self.serve_inner(&torrent, headers)
+            .await
+    }
+}
+
+impl TorrentSource {
+    pub(crate) async fn serve_inner(
+        &self,
+        torrent: &std::sync::Arc<crate::torrent::TorrentManager>,
+        headers: &HeaderMap,
+    ) -> Result<Response> {
+        // Only the item-page ffprobe marks its reads speculative. Play
+        // can reuse those pieces and preempt unrelated prefetches.
+        let prefetch = headers
+            .get("x-remux-prefetch")
+            .is_some_and(|v| v == "1");
+        let file = torrent
+            .resolve(self, prefetch)
             .await
             .context_bad_request("failed to resolve torrent")?;
-        let headers = match with_explicit_suffix_range(headers, len) {
-            Some(headers) => headers,
-            None => return Ok(range_not_satisfiable(len)),
-        };
-
-        let response = HttpSource {
-            url: resolved,
-            request_headers: Default::default(),
-            response_headers: Default::default(),
-        }
-        .serve_inner(&headers, true)
-        .await?;
-        let (parts, body) = response.into_parts();
-        let stream = async_stream::stream! {
-            let _lease = lease;
-            let mut stream = body.into_data_stream();
-            while let Some(chunk) = stream.next().await {
-                yield chunk;
-            }
-        };
-        Ok(Response::from_parts(parts, Body::from_stream(stream)))
+        let content_type = mime_from_path(std::path::Path::new(&file.name));
+        torrent_response(headers, file.length, content_type, move |offset, length| {
+            let reader = file
+                .reader(offset, length)
+                .context_bad_gateway("failed to open torrent range")?;
+            let stream = async_stream::stream! {
+                // The file keeps the lease alive until the HTTP body drops.
+                // A large piece can take longer than the idle timeout to verify
+                // on a capped connection. Count useful partial blocks too.
+                let mut chunks = ReaderStream::with_capacity(reader, 64 * 1024);
+                const READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+                loop {
+                    let mut accepted = file.accepted_bytes();
+                    // Another file on the same swarm can also make progress.
+                    // Do not let that hide a missing piece indefinitely.
+                    let ceiling = accepted.saturating_add(2 * seikai_stream::MAX_PIECE as u64);
+                    loop {
+                        match tokio::time::timeout(READ_TIMEOUT, chunks.next()).await {
+                            Ok(Some(chunk)) => { yield chunk; break; }
+                            Ok(None) => return,
+                            Err(_) => {
+                                let next = file.accepted_bytes();
+                                if next <= accepted || next >= ceiling {
+                                    yield Err(io::Error::new(io::ErrorKind::TimedOut, "torrent read timed out"));
+                                    return;
+                                }
+                                accepted = next;
+                            }
+                        }
+                    }
+                }
+            };
+            Ok(Body::from_stream(stream))
+        })
     }
+}
+
+/// Resolve suffix and finite ranges before opening a reader so a seek never
+/// downloads the preceding bytes.
+fn torrent_response(
+    headers: &HeaderMap,
+    total: u64,
+    content_type: &'static str,
+    open: impl FnOnce(u64, u64) -> Result<Body>,
+) -> Result<Response> {
+    let range = headers
+        .get(http::header::RANGE)
+        .and_then(|value| {
+            value
+                .to_str()
+                .ok()
+        });
+    let mut response = Response::builder()
+        .header(http::header::ACCEPT_RANGES, "bytes")
+        .header(http::header::CONTENT_TYPE, content_type);
+    let (start, length) = match resolve_range(range, total) {
+        RangeRequest::Unsatisfiable => return Ok(range_not_satisfiable(total)),
+        RangeRequest::Full => (0, total),
+        RangeRequest::Partial(start, end) => {
+            response = response
+                .status(http::StatusCode::PARTIAL_CONTENT)
+                .header(
+                    http::header::CONTENT_RANGE,
+                    format!("bytes {start}-{end}/{total}"),
+                );
+            (start, end - start + 1)
+        }
+    };
+    let body = if length == 0 {
+        Body::empty()
+    } else {
+        open(start, length)?
+    };
+    Ok(response
+        .header(http::header::CONTENT_LENGTH, length)
+        .body(body)
+        .unwrap())
 }
 
 /// How a request's `Range` header applies to a body of known size.
@@ -1384,42 +1307,6 @@ pub fn resolve_range(range: Option<&str>, total: u64) -> RangeRequest {
     RangeRequest::Partial(start, end.min(total - 1))
 }
 
-/// `headers` with a suffix range (`bytes=-N`, the last N bytes) written as
-/// the explicit range it means for a file of `len` bytes; `None` when it asks
-/// for nothing of it. librqbit reads only `bytes=N-`, and served a suffix
-/// range from byte 0, so `serve_inner` read the whole torrent before its
-/// first byte: Moonfin's player asks for the last 64 KiB as it opens a file.
-fn with_explicit_suffix_range(headers: &HeaderMap, len: u64) -> Option<HeaderMap> {
-    let range = headers
-        .get(http::header::RANGE)
-        .and_then(|value| {
-            value
-                .to_str()
-                .ok()
-        });
-    if !range.is_some_and(|range| {
-        range
-            .trim_start_matches("bytes=")
-            .trim_start()
-            .starts_with('-')
-    }) {
-        return Some(headers.clone());
-    }
-    match resolve_range(range, len) {
-        RangeRequest::Partial(start, end) => {
-            let mut headers = headers.clone();
-            headers.insert(
-                http::header::RANGE,
-                http::HeaderValue::from_str(&format!("bytes={start}-{end}"))
-                    .expect("digits are a valid header value"),
-            );
-            Some(headers)
-        }
-        RangeRequest::Full => Some(headers.clone()),
-        RangeRequest::Unsatisfiable => None,
-    }
-}
-
 pub fn range_not_satisfiable(total: u64) -> Response {
     Response::builder()
         .status(http::StatusCode::RANGE_NOT_SATISFIABLE)
@@ -1451,8 +1338,7 @@ pub fn mime_from_path(path: &std::path::Path) -> &'static str {
 mod tests {
     use super::{
         HttpSource, RangeRequest, STREAM_PROXY_CLIENT, StreamDescriptor, StreamInfo,
-        TrackerUrl, is_tracker_url, mime_from_path, resolve_range,
-        with_explicit_suffix_range,
+        TrackerUrl, is_tracker_url, mime_from_path, resolve_range, torrent_response,
     };
     use axum::response::Response;
     use http::HeaderMap;
@@ -1878,7 +1764,7 @@ mod tests {
                 response_headers: Default::default(),
             };
             let response = source
-                .serve_inner(&http::HeaderMap::new(), false)
+                .serve_inner(&http::HeaderMap::new())
                 .await
                 .unwrap();
             assert_eq!(response.status(), http::StatusCode::TOO_MANY_REQUESTS);
@@ -1895,47 +1781,6 @@ mod tests {
             upstream.assert();
             upstream.delete();
         }
-    }
-
-    #[tokio::test]
-    async fn torrent_proxy_bounds_finite_ranges() {
-        let server = httpmock::MockServer::start();
-        let payload = vec![b'x'; 2048];
-        server.mock(|when, then| {
-            when.method(httpmock::Method::GET)
-                .path("/file.mkv")
-                .header("Range", "bytes=0-");
-            then.status(206)
-                .header("Content-Range", "bytes 0-2047/2048")
-                .header("Accept-Ranges", "bytes")
-                .body(payload);
-        });
-
-        let source = HttpSource {
-            url: format!("{}/file.mkv", server.base_url()),
-            request_headers: Default::default(),
-            response_headers: Default::default(),
-        };
-        let mut headers = http::HeaderMap::new();
-        headers.insert(
-            http::header::RANGE,
-            http::HeaderValue::from_static("bytes=0-1023"),
-        );
-
-        let response = source
-            .serve_inner(&headers, true)
-            .await
-            .unwrap();
-        assert_eq!(response.status(), http::StatusCode::PARTIAL_CONTENT);
-        assert_eq!(response.headers()[http::header::CONTENT_LENGTH], "1024");
-        assert_eq!(
-            response.headers()[http::header::CONTENT_RANGE],
-            "bytes 0-1023/2048"
-        );
-        let body = axum::body::to_bytes(response.into_body(), 2048)
-            .await
-            .unwrap();
-        assert_eq!(body.len(), 1024);
     }
 
     #[tokio::test]
@@ -1972,7 +1817,7 @@ mod tests {
                     http::HeaderValue::from_static("bytes=0-"),
                 );
                 source
-                    .serve_inner(&headers, false)
+                    .serve_inner(&headers)
                     .await
             }
         };
@@ -2017,7 +1862,7 @@ mod tests {
         };
 
         let blocked = source
-            .serve_inner(&http::HeaderMap::new(), false)
+            .serve_inner(&http::HeaderMap::new())
             .await
             .err()
             .expect("the error clip must not be served");
@@ -2025,63 +1870,62 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn torrent_proxy_does_not_rewrite_full_responses_as_partial() {
-        let server = httpmock::MockServer::start();
-        let payload = vec![b'x'; 2048];
-        server.mock(|when, then| {
-            when.method(httpmock::Method::GET)
-                .path("/file.mkv")
-                .header("Range", "bytes=0-");
-            then.status(200)
-                .header("Accept-Ranges", "bytes")
-                .body(payload);
-        });
-
-        let source = HttpSource {
-            url: format!("{}/file.mkv", server.base_url()),
-            request_headers: Default::default(),
-            response_headers: Default::default(),
-        };
-        let mut headers = http::HeaderMap::new();
-        headers.insert(
-            http::header::RANGE,
-            http::HeaderValue::from_static("bytes=0-1023"),
-        );
-
-        let response = source
-            .serve_inner(&headers, true)
-            .await
-            .unwrap();
-        assert_eq!(response.status(), http::StatusCode::OK);
-        let body = axum::body::to_bytes(response.into_body(), 2048)
-            .await
-            .unwrap();
-        assert_eq!(body.len(), 2048);
-    }
-
-    /// Moonfin asks for the last 64 KiB as it opens a file; a torrent served
-    /// that from byte 0 and read the whole file first.
-    #[test]
-    fn a_suffix_range_becomes_the_explicit_range_it_means() {
-        let range = |value: &str| {
+    async fn torrent_response_opens_only_the_requested_bytes() {
+        for (range, status, content_range, expected) in [
+            (None, 200, None, "0123456789"),
+            (Some("bytes=1-3"), 206, Some("bytes 1-3/10"), "123"),
+            (Some("bytes=8-"), 206, Some("bytes 8-9/10"), "89"),
+            (Some("bytes=9-99"), 206, Some("bytes 9-9/10"), "9"),
+            (Some("bytes=-3"), 206, Some("bytes 7-9/10"), "789"),
+            (Some("bytes=-0"), 416, Some("bytes */10"), ""),
+            (Some("bytes=10-"), 416, Some("bytes */10"), ""),
+        ] {
             let mut headers = HeaderMap::new();
-            headers.insert(
-                http::header::RANGE,
-                value
-                    .parse()
-                    .unwrap(),
+            if let Some(value) = range {
+                headers
+                    .insert(http::header::RANGE, http::HeaderValue::from_static(value));
+            }
+            let response =
+                torrent_response(&headers, 10, "video/mp4", |offset, length| {
+                    assert_ne!(status, 416);
+                    let bytes =
+                        &"0123456789"[offset as usize..(offset + length) as usize];
+                    Ok(axum::body::Body::from(bytes))
+                })
+                .unwrap();
+            assert_eq!(
+                response
+                    .status()
+                    .as_u16(),
+                status
             );
-            with_explicit_suffix_range(&headers, 1000).map(|headers| {
-                headers[http::header::RANGE]
-                    .to_str()
-                    .unwrap()
+            assert_eq!(response.headers()[http::header::ACCEPT_RANGES], "bytes");
+            assert_eq!(
+                response.headers()[http::header::CONTENT_LENGTH],
+                expected
+                    .len()
                     .to_string()
-            })
-        };
-        assert_eq!(range("bytes=-64").as_deref(), Some("bytes=936-999"));
-        assert_eq!(range("bytes=-5000").as_deref(), Some("bytes=0-999"));
-        assert_eq!(range("bytes=100-").as_deref(), Some("bytes=100-"));
-        assert_eq!(range("bytes=-0"), None);
+            );
+            assert_eq!(
+                response
+                    .headers()
+                    .get(http::header::CONTENT_RANGE)
+                    .map(|v| v
+                        .to_str()
+                        .unwrap()),
+                content_range
+            );
+            let body = axum::body::to_bytes(response.into_body(), 10)
+                .await
+                .unwrap();
+            assert_eq!(body.as_ref(), expected.as_bytes());
+        }
+        let empty = torrent_response(&HeaderMap::new(), 0, "video/mp4", |_, _| {
+            panic!("opened empty file")
+        })
+        .unwrap();
+        assert_eq!(empty.status(), http::StatusCode::OK);
+        assert_eq!(empty.headers()[http::header::CONTENT_LENGTH], "0");
     }
 
     #[test]
@@ -2126,7 +1970,7 @@ mod tests {
             headers.insert(http::header::RANGE, http::HeaderValue::from_static(range));
         }
         source
-            .serve_inner(&headers, false)
+            .serve_inner(&headers)
             .await
             .unwrap()
     }
@@ -2193,7 +2037,7 @@ mod tests {
             http::HeaderValue::from_static("bytes=0-"),
         );
         let response = source
-            .serve_inner(&headers, false)
+            .serve_inner(&headers)
             .await
             .unwrap();
         assert_eq!(response.status(), http::StatusCode::OK);

@@ -31,4 +31,6 @@ jobs:
         # long time behind `#![allow(warnings)]`.
         env:
           RUSTFLAGS: -D warnings
-        run: cargo test -p remux-server -p remux-sdks
+          # The debug builds of the item and stream resolution tests exceed 2 MiB.
+          RUST_MIN_STACK: "16777216"
+        run: cargo test --locked -p remux-server -p remux-sdks
